@@ -112,6 +112,24 @@ Read that file in bounded pages to recover omitted content. If output persistenc
 fails, the reply explicitly reports that the full output is unavailable and keeps
 the preview, without interrupting the Agent loop or rerunning the code.
 
+### Optional batch tool calls with `run_code`
+
+On Python 3.11+, set `tools.enable_run_code` to `true` and start with
+`uv run --extra run-code python -m box_agent.cli`. The tool is off by default.
+In the Monty sandbox, await each tool call and group independent reads with
+`asyncio.gather`. This example prints the length of the first page of each file.
+
+```python
+import asyncio
+pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
+print([len(page) for page in pages])
+```
+
+Use `with_meta=True` for pagination. For MCP, discover a reference with
+`tool_search` first, then use `await tools.call(ref, args)`. Child calls use the
+main loop's permissions, approvals, hooks and budgets. Approval resumes the
+pending call. A denial stops the script.
+
 ### Multi-Provider LLM
 
 One config, any provider:

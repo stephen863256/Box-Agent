@@ -111,6 +111,9 @@ class ToolCallRecord:
     hook_rejection: dict[str, Any] | None = None
     artifact_evidence_text: str | None = None
     artifact_evidence_files: tuple[Path, ...] = ()
+    parent_tool_call_id: str | None = None
+    child_result: ToolResult | None = None
+    duplicate_query: bool = False
 
 
 @dataclass(slots=True)

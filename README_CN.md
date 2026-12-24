@@ -86,6 +86,23 @@ fail-closed 运行时策略。把多个已知本地文本路径放入 `files`，
 
 Python 运行在隔离的 Jupyter 内核中，预装数据科学包（`pandas`、`numpy`、`matplotlib`、`scikit-learn`、`openpyxl`、`xlrd`）。生成的文件（图表、CSV、PDF）会被自动检测并以结构化 Artifact 呈现。
 
+### 用 `run_code` 批量调用工具（可选）
+
+使用 Python 3.11 或更高版本，将默认关闭的 `tools.enable_run_code` 设为 `true`，
+用 `uv run --extra run-code python -m box_agent.cli` 启动。
+在 Monty 沙箱中，所有工具调用都要用 `await`。独立的读取可以用 `asyncio.gather`
+并发执行。下面的示例输出两个文件各自第一页的字符数。
+
+```python
+import asyncio
+pages = await asyncio.gather(tools.read_file("a.txt"), tools.read_file("b.txt"))
+print([len(page) for page in pages])
+```
+
+需要分页信息时传入 `with_meta=True`。调用 MCP 工具前，先在脚本外用 `tool_search`
+获取引用，再在脚本内用 `await tools.call(ref, args)` 调用。子调用沿用主循环的权限、
+审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
+
 ### 多 LLM 提供商
 
 一份配置，任意切换：

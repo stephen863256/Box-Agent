@@ -385,6 +385,7 @@ class ToolsConfig(BaseModel):
 
     # Basic tools (file operations, bash)
     enable_file_tools: bool = True
+    enable_run_code: bool = False  # Optional isolated tool orchestration (run-code extra)
     enable_bash: bool = True
     enable_todo: bool = True  # Task tracking for multi-step workflows
     enable_sub_agent: bool = True  # Sub-agent for isolated context execution

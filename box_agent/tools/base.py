@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -55,6 +55,10 @@ class ToolResult(BaseModel):
     # diagnostic. Include all relevant output and errors in this replacement.
     # Failed replies still pass through the shared single-result and batch budgets.
     model_context: str | None = None
+    # Internal only. A text replacement invalidates both the original data and
+    # the right to resume a program with the original error.
+    program_data: Any | None = Field(default=None, exclude=True, repr=False)
+    error_kind: Literal["business"] | None = Field(default=None, exclude=True, repr=False)
     # Complete persistable text when ``content`` is intentionally bounded by
     # the tool. The shared result-storage seam consumes it before the
     # object leaves the execution loop; excluding it avoids duplicating a large
@@ -203,6 +207,8 @@ class ToolInvocationContext:
     interruption_receipt: ToolInterruptionReceipt | None = None
     # Shared only by calls issued together, before the model can observe results.
     batch_token: object | None = None
+    # Bound to a single model step by the engine, never passed to the guest.
+    invoke_child_tool: Callable[[str, dict[str, Any]], Awaitable[ToolResult]] | None = None
 
 
 class Tool:

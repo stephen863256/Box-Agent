@@ -780,6 +780,14 @@ def _workspace_tool_registrations(
         workspace_dir, permission_engine=permission_engine, builtin_skills_dir=builtin_skills_dir,
     )
 
+    if getattr(config.tools, "enable_run_code", False) is True:
+        from .run_code import RunCodeTool, monty_binary
+
+        if monty_binary() is not None:
+            yield "run_code", RunCodeTool
+        else:
+            _out("Skipping run_code: install the run-code extra with Python 3.11+")
+
     if config.tools.enable_bash:
         def pptx_sync_scripts() -> tuple[Path, ...] | Path | None:
             relative_path = "scripts/sync_image_manifest_status.js"

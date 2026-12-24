@@ -9,10 +9,11 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...events import AgentEvent, ArtifactEvent, LLMActivityEvent, ToolCallResult, ToolCallStart
 from ...artifact_publication import apply_delivery_policy
@@ -38,7 +39,7 @@ from ..background_delegation import batch_checks_enabled, current_jobs, wait_ins
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..execution_result_tool import ReportExecutionResultTool
 from ..file_change_receipts import persist_file_change
-from ..delegated_budget import DelegatedBudget, current_budgets
+from ..delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from ..bash_tool import BashTool
 from ..file_tools import ReadTool, WriteTool
 from ..image_generation_tool import GenerateImageTool
@@ -74,6 +75,9 @@ from .scheduler import (
 )
 from .wait_guidance import WaitGuidance
 
+
+if TYPE_CHECKING:
+    from .nested import ChildToolScope
 
 _log = logging.getLogger("box_agent.core")
 
@@ -117,6 +121,10 @@ class DefaultToolEngine:
                 else None
             ),
         )
+        if "run_code" in prepared.targets:
+            from ..run_code import describe_run_code
+
+            prepared = describe_run_code(prepared)
 
         # A request can be prepared twice. Filter only this request, including
         # aliases, without mutating the cached definitions or the next request.
@@ -359,7 +367,9 @@ class DefaultToolEngine:
                 "Verify and record results, then ask the same question before proceeding."
             )
         elif call.name == "web_search":
-            call.allowed, call.rejection = self._search.reserve(call.arguments, search, self._budget)
+            reservation = self._search.reserve(call.arguments, search, self._budget)
+            call.allowed, call.rejection = reservation.allowed, reservation.error
+            call.duplicate_query = reservation.duplicate
         else:
             call.allowed, call.rejection = self._budget.reserve(
                 call.name, call.arguments, workspace_dir=context.workspace_dir
@@ -411,7 +421,8 @@ class DefaultToolEngine:
             if (call.parallel and not allow_hosted_image_approval
                     and call.target.invocation_may_require_user_input(call.arguments)):
                 call.parallel = False
-            await run_session_write(context.session_log, context.record_call, call, control.step)
+            if call.parent_tool_call_id is None:
+                await run_session_write(context.session_log, context.record_call, call, control.step)
         call.started_at = perf_counter()
         if not allow_hosted_image_approval:
             self._trace_call_request(call, control.step)
@@ -422,6 +433,9 @@ class DefaultToolEngine:
             "arguments": call.arguments, "allowed_to_execute": call.allowed,
             "user_visible": call.user_visible,
         }
+        if call.parent_tool_call_id is not None:
+            trace["parent_tool_call_id"] = call.parent_tool_call_id
+            trace["user_visible"] = False
         if call.parallel:
             trace["parallel"] = True
         emit_session_trace("tool.request", turn_id=self._context.turn_id, step=step,
@@ -432,13 +446,16 @@ class DefaultToolEngine:
         base = self._context.hook_context
         if base is None:
             raise RuntimeError("HookDispatchPort 缺少装配层提供的 Run 身份")
+        if call.parent_tool_call_id is not None:
+            payload["parent_tool_call_id"] = call.parent_tool_call_id
         return replace(
             base, event=event, step=step, tool_call_id=call.call_id,
             payload={"tool_name": call.name, "tool_call_id": call.call_id,
                      "arguments": call.arguments, **payload},
         )
 
-    def _request(self, call: ToolCallRecord, prepared: PreparedTools) -> ToolInvocationRequest:
+    def _request(self, call: ToolCallRecord, prepared: PreparedTools,
+                 control: ToolStepControl | None = None, search: SearchBatch | None = None) -> ToolInvocationRequest:
         error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
             error = f"Unknown tool: {call.name}"
@@ -447,13 +464,75 @@ class DefaultToolEngine:
         else:
             result = ToolResult(
                 success=False, content="", error=error or "", raw_output=call.hook_rejection,
+                error_kind="business" if call.duplicate_query else None,
             ) if not call.allowed or error else None
+        invocation = self._invocation_context(call)
+        if control is not None and call.allowed and call.name == "run_code" and call.parent_tool_call_id is None:
+            from ..run_code import RunCodeTool
+
+            if type(call.target) is RunCodeTool and search is not None:
+                from .nested import ChildToolScope
+
+                invocation = replace(invocation, invoke_child_tool=ChildToolScope(
+                    call.call_id, prepared, partial(self._invoke_child_tool, control, search),
+                    asyncio.Semaphore(max(1, self._options.max_parallel_tools)),
+                    asyncio.Semaphore(self._options.web_search_concurrency),
+                ))
+
+        def check_admission() -> str | None:
+            if call.parent_tool_call_id is not None:
+                from .nested import trusted_target
+
+                # Deferred MCP targets live in the exposure catalog. The prepared
+                # call below checks the catalog's current object and generation.
+                if call.tool_id and getattr(self._tool_exposure, "_deferred_mcp", False):
+                    current = self._tool_exposure.is_current_target(call.name, call.target)
+                else:
+                    current = self._tools.get(call.name) is call.target
+                if not current or not trusted_target(call):
+                    return f"Tool '{call.name}' is no longer available."
+            issue = prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)
+            return issue or self._context.policy_error(call.name, call.arguments)
+
+        recheck = (
+            call.parent_tool_call_id is not None or call.routed
+            or getattr(self._tool_exposure, "stable_prefix", False)
+        )
         return ToolInvocationRequest(
             call.call_id, call.name, call.arguments, immediate_result=result,
             on_invoke=lambda: setattr(call, "invoked", True),
-            invocation_context=self._invocation_context(call),
-            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or self._context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
+            invocation_context=invocation,
+            admission_check=check_admission if recheck else None,
         )
+
+    async def _invoke_child_tool(
+        self, control: ToolStepControl, search: SearchBatch,
+        scope: ChildToolScope, name: str, arguments: dict[str, Any],
+    ) -> ToolResult:
+        """Run one tool against the parent's snapshot without opening a model step."""
+        if self._active_calls is None or self._context.is_cancelled():
+            return ToolResult(success=False, error="Child invocation cancelled")
+        prepared = scope.prepared
+        call = scope.prepare(name, arguments)
+        summary = ToolStepSummary()
+        start = self._start_call(call, prepared, control, summary, search)
+        async with scope.schedule(call, start):
+            result = ToolResult(success=False, error="Child invocation interrupted")
+            request = self._request(call, prepared)
+            with bind_budgets(self._child_budgets):
+                async with aclosing(self._scheduler.invoke_serial(request)) as records:
+                    async for record in records:
+                        if isinstance(record, ToolInvocationCompleted):
+                            result = record.result
+                # Approval retries must see the same budget and target checks as the first attempt.
+                async with scope.state:
+                    async for _ in self._finish_call(
+                        call, result, prepared, control, summary, search, set(), child_scope=scope,
+                        child_request=request,
+                    ):
+                        pass
+        assert call.child_result is not None
+        return call.child_result
 
     def _invocation_context(self, call: ToolCallRecord) -> ToolInvocationContext:
         return ToolInvocationContext(
@@ -512,25 +591,36 @@ class DefaultToolEngine:
         prepared: PreparedTools, control: ToolStepControl,
         summary: ToolStepSummary, search: SearchBatch, emitted_paths: set,
         *, skip_result_hooks: bool = False, preserve_result_on_cancel: bool = False,
+        child_scope: ChildToolScope | None = None, child_request: ToolInvocationRequest | None = None,
     ) -> AsyncIterator[AgentEvent]:
         context = self._context
-        self._log_result(call, result)
+        if call.parent_tool_call_id is None:
+            self._log_result(call, result)
         if not result.success and result.permission_request:
             if context.permission_negotiator:
+                def retry_offer_error() -> str | None:
+                    if child_request is not None:
+                        # Each permission gate can be followed by a new admission failure.
+                        call.invoked = False
+                    validate = prepared.validate_routed_call if call.routed else prepared.validate_call
+                    return validate(call.name) or context.policy_error(call.name, call.arguments)
+
                 async with aclosing(stream_tool_permission_chain(
                     result=result, permission_negotiator=context.permission_negotiator,
+                    approval_wait=child_scope.approval_wait if child_scope else None,
                     tool_name=call.name, tool=call.target, arguments=call.arguments,
-                    retry_offer_error=lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or context.policy_error(call.name, call.arguments),
+                    retry_offer_error=retry_offer_error,
                     retry_records=lambda approval: self._scheduler.invoke_serial(
-                        ToolInvocationRequest(
+                        replace(child_request, approved_permission_request=approval)
+                        if child_request is not None else ToolInvocationRequest(
                             call.call_id, call.name, call.arguments,
                             approved_permission_request=approval,
                             invocation_context=self._invocation_context(call),
                             on_invoke=lambda: setattr(call, "invoked", True),
-                            admission_check=(lambda: (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name)) or context.policy_error(call.name, call.arguments)) if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
+                            admission_check=retry_offer_error if call.routed or getattr(self._tool_exposure, "stable_prefix", False) else None,
                         )
                     ),
-                    on_retry=lambda retry: self._log_result(call, retry),
+                    on_retry=None if child_request is not None else lambda retry: self._log_result(call, retry),
                 )) as records:
                     async for record in records:
                         if isinstance(record, PermissionChainCompleted):
@@ -633,7 +723,7 @@ class DefaultToolEngine:
                         text_resolution = await context.hook_dispatch.after_tool(
                             self._hook_context(
                                 call, control.step, "tool.after_execution", executed=call.executed,
-                                success=result.success, user_visible=call.user_visible,
+                                success=result.success, user_visible=call.user_visible and call.parent_tool_call_id is None,
                             ), ResultText(content, error),
                         )
                     elif context.hooks.hooks and call.user_visible:
@@ -654,7 +744,35 @@ class DefaultToolEngine:
             text_resolution = ResultTextResolution(cancelled_text, suppressed=True, modified=True)
         if text_resolution is not None:
             content, error = text_resolution.text.content, text_resolution.text.error
+        async def notify_finished(visible_content: str, visible_error: str | None) -> None:
+            if context.hook_dispatch is not None and not context.is_cancelled():
+                await context.hook_dispatch.observe(self._hook_context(
+                    call, control.step, "tool.finished", executed=call.executed,
+                    success=call.child_result.success if call.child_result is not None else result.success,
+                    user_visible=call.user_visible and call.parent_tool_call_id is None,
+                    content=visible_content, error=visible_error,
+                    suppressed=bool(text_resolution and text_resolution.suppressed),
+                    hook_source=text_resolution.source if text_resolution else None,
+                    hook_rejection=call.hook_rejection,
+                ))
+
         hook_text_modified = bool(text_resolution and text_resolution.modified)
+        if call.parent_tool_call_id is not None:
+            from .nested import child_reply
+
+            call.child_result = child_reply(
+                call, result, content, error,
+                text_modified=hook_text_modified or bool(text_resolution and text_resolution.suppressed),
+            )
+            if call.name == "web_search" and call.child_result.success:
+                call.child_result.content = self._search.nested_content(content, call.arguments, search)
+            await notify_finished(call.child_result.content, call.child_result.error)
+            emit_session_trace("tool.response", turn_id=context.turn_id, step=control.step,
+                               tool_call_id=call.call_id, data={
+                                   "tool_name": call.name, "parent_tool_call_id": call.parent_tool_call_id,
+                                   "success": call.child_result.success, "executed": call.executed,
+                               })
+            return
         outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
             arguments=call.arguments, result=result, visible_content=content, visible_error=error,
@@ -850,7 +968,7 @@ class DefaultToolEngine:
                         and call.user_visible and context.workspace_dir):
                     call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
                 result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
-                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared))) as records:
+                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared, control, search))) as records:
                     async for record in records:
                         if isinstance(record, ToolInvocationCompleted):
                             result = record.result

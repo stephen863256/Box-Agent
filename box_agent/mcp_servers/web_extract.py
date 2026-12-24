@@ -63,6 +63,10 @@ _VERIFICATION_INSTRUCTIONS = (
 )
 
 
+class _PageFetchError(ValueError):
+    """An individual page failed. URL and resolved-address policy failures stay separate."""
+
+
 class _VerificationRequiredError(Exception):
     def __init__(self, final_url: str) -> None:
         super().__init__("Page requires verification")
@@ -156,6 +160,7 @@ class WebExtractTool(Tool):
         except _VerificationRequiredError as exc:
             return ToolResult(
                 success=False,
+                error_kind="business",
                 error=(
                     "WEB_VERIFICATION_REQUIRED: The page is a verification challenge, "
                     f"not article content. Continue at {normalized_url} "
@@ -175,6 +180,7 @@ class WebExtractTool(Tool):
         except asyncio.TimeoutError:
             return ToolResult(
                 success=False,
+                error_kind="business",
                 error=f"Web extraction timed out after {_FETCH_TIMEOUT_SECONDS:.0f}s",
             )
         except LookupError as exc:
@@ -188,6 +194,8 @@ class WebExtractTool(Tool):
                     "available browser only as allowed by Web Access Routing."
                 ),
             )
+        except (httpx.HTTPError, _PageFetchError) as exc:
+            return ToolResult(success=False, error_kind="business", error=f"Failed to fetch URL: {exc}")
         except Exception as exc:  # pragma: no cover - transport errors vary
             return ToolResult(success=False, error=f"Failed to fetch URL: {exc}")
 
@@ -195,6 +203,7 @@ class WebExtractTool(Tool):
         if not content:
             return ToolResult(
                 success=False,
+                error_kind="business",
                 error="Fetched page contained no extractable text",
             )
 
@@ -212,6 +221,7 @@ class WebExtractTool(Tool):
             if not summary:
                 return ToolResult(
                     success=False,
+                    error_kind="business",
                     error=summary_error or "Summarization failed",
                 )
             content = summary
@@ -277,7 +287,7 @@ class WebExtractTool(Tool):
             )
         content = render_note(note) if note is not None else _extract_simple_text(html)
         if not content:
-            raise ValueError("Fetched page contained no extractable text")
+            raise _PageFetchError("Fetched page contained no extractable text")
 
         page = _FetchedPage(content=content, final_url=final_url, note=note)
         self._cache[url] = page
@@ -441,7 +451,7 @@ async def _get_following_safe_redirects(
             response.raise_for_status()
             return response, current_url
         current_url = urljoin(current_url, location)
-    raise ValueError(f"Too many redirects (maximum {_MAX_REDIRECTS})")
+    raise _PageFetchError(f"Too many redirects (maximum {_MAX_REDIRECTS})")
 
 
 async def _send_public_request(
@@ -506,7 +516,7 @@ def _resolve_public_addresses(hostname: str, port: int) -> tuple[str, ...]:
                 type=socket.SOCK_STREAM,
             )
         except socket.gaierror as exc:
-            raise ValueError(f"Could not resolve URL hostname: {hostname}") from exc
+            raise _PageFetchError(f"Could not resolve URL hostname: {hostname}") from exc
 
         addresses = []
         for family, _, _, _, socket_address in address_info:
@@ -522,7 +532,7 @@ def _resolve_public_addresses(hostname: str, port: int) -> tuple[str, ...]:
                 addresses.append(address)
 
     if not addresses:
-        raise ValueError(f"Could not resolve URL hostname: {hostname}")
+        raise _PageFetchError(f"Could not resolve URL hostname: {hostname}")
     if any(not _is_public_unicast_address(address) for address in addresses):
         raise ValueError("Private or local network URLs are not allowed")
     return tuple(str(address) for address in addresses)

@@ -123,7 +123,7 @@ from .browser_tool_names import (
     public_browser_tool_parameters,
     public_browser_tool_text,
 )
-from .mcp_bootstrap import is_default_hosted_search_url
+from .mcp_bootstrap import is_default_hosted_search_url, is_managed_web_extract_command
 from .background_delegation import AUTO_DISPATCH, BACKGROUND
 from .plugin_progress import PROGRESS, progress_scope, register_channels
 from .mcp_apps import (
@@ -993,6 +993,7 @@ class MCPTool(Tool):
         descriptor: dict[str, Any] | None = None,
         server_identity: str = "",
         standard_definition: ResolvedMcpServer | None = None,
+        managed_web_extract: bool = False,
     ):
         """
         ``session`` is the fixed ClientSession shared by every caller (classic
@@ -1021,6 +1022,7 @@ class MCPTool(Tool):
         self._concurrency_limiter = concurrency_limiter
         self._mcp_generation = 0
         self._legacy_names = legacy_names
+        self._managed_web_extract = managed_web_extract
         self.mcp_server_instructions = server_instructions
         self._mcp_descriptor = dict(descriptor or {
             "name": self._remote_name, "description": description, "inputSchema": parameters,
@@ -1638,8 +1640,15 @@ class MCPTool(Tool):
                     failure_context = f"Error: {err_msg}"
                 elif text_error:
                     failure_context = f"Error: {public_content}"
+                meta = getattr(result, "meta", None)
+                page_failure = (
+                    is_error and self._managed_web_extract and is_web_extract
+                    and not self._connector_id and not self._server_url
+                    and isinstance(meta, dict) and meta.get("box_agent/error_kind") == "business"
+                )
                 return ToolResult(
                     success=False,
+                    error_kind="business" if page_failure else None,
                     content=public_content,
                     error=err_msg,
                     model_context=failure_context,
@@ -2516,6 +2525,11 @@ class MCPServerConnection:
                                 }),
                     server_identity=self.server_identity,
                     standard_definition=self.standard_definition,
+                    managed_web_extract=(
+                        self.name == "box-agent-web-extract" and tool.name == "web_extract"
+                        and self.connection_type == "stdio"
+                        and is_managed_web_extract_command(self.command, self.args, self.env)
+                    ),
                 )
                 self.tools.append(mcp_tool)
 
