@@ -23,15 +23,16 @@ from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools import run_code
 from box_agent.tools.base import ToolInvocationContext, ToolResult
-from box_agent.tools.bash_tool import BashTool
+from box_agent.tools.bash_tool import BackgroundShellManager, BashKillTool, BashOutputTool, BashTool
 from box_agent.tools.engine import results as result_pipeline
 from box_agent.tools.engine.call_contracts import ToolStepSummary
 from box_agent.tools.engine.engine import DefaultToolEngine
-from box_agent.tools.engine.nested import SHORTCUTS, Shortcut
+from box_agent.tools.engine.nested import SHORTCUTS
 from box_agent.tools.file import JsonlQueryTool, ReadTool
+from box_agent.tools.file.apply_patch_tool import ApplyPatchTool
 from box_agent.tools.file.email_tool import ReadEmailTool
 from box_agent.tools.file.validate_table_tool import ValidateTableTool
-from box_agent.tools.file_tools import AppendTool, SearchFilesTool, WriteTool
+from box_agent.tools.file_tools import AppendTool, EditTool, SearchFilesTool, WriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.mcp_bootstrap import HOSTED_SEARCH_SERVER, HOSTED_SEARCH_SERVER_NAME
 from box_agent.tools.mcp_loader import MCPTool
@@ -1037,7 +1038,7 @@ async def test_invalid_inputs_are_rejected_before_worker_start(invalid):
 
 @requires_monty
 @pytest.mark.parametrize("target_type", [JsonlQueryTool, AppendTool])
-async def test_tool_ref_must_be_acknowledged_and_point_to_a_permitted_reader(tmp_path, target_type):
+async def test_tool_ref_must_be_acknowledged_before_read_or_write(tmp_path, target_type):
     (tmp_path / "rows.jsonl").write_text('{"value":42}\n')
     catalog, active = MCPToolCatalog(), OrderedDict()
     manager = MCPToolExposureManager(catalog, active)
@@ -1051,7 +1052,7 @@ async def test_tool_ref_must_be_acknowledged_and_point_to_a_permitted_reader(tmp
     ref = json.loads(result.content)["activated"][0]["tool_ref"]
     args = {"path": "rows.jsonl"}
     if target_type is AppendTool:
-        args["content"] = "must not be written"
+        args["content"] = "approved append"
     code = f"print(await tools.call({ref!r}, {args!r}))"
     denied = await run(tmp_path, code, tools=tools, tool_exposure_manager=manager)
     assert not denied.success
@@ -1062,8 +1063,8 @@ async def test_tool_ref_must_be_acknowledged_and_point_to_a_permitted_reader(tmp
     assert engine.prepare_tools().route_refs[ref] == target.name
     reply = await run(tmp_path, code, tools=tools, tool_exposure_manager=manager)
     if target_type is AppendTool:
-        assert not reply.success and "append_file is not available to run_code" in reply.error
-        assert (tmp_path / "rows.jsonl").read_text() == '{"value":42}\n'
+        assert reply.success, reply.error
+        assert (tmp_path / "rows.jsonl").read_text() == '{"value":42}\napproved append'
     else:
         assert reply.success, reply.error
         assert json.loads(reply.content)["records"][0]["data"]["value"] == 42
@@ -2270,12 +2271,13 @@ async def test_search_result_keys_shared_across_call_boundaries(tmp_path, audit,
 
 
 @pytest.fixture
-def write_tools(tmp_path, monkeypatch):
-    # Exercise child delivery independently of the production shortcut inventory.
-    monkeypatch.setitem(SHORTCUTS, "write_file", Shortcut("path", (WriteTool,)))
-    monkeypatch.setitem(SHORTCUTS, "bash", Shortcut("command", (BashTool,)))
+def write_tools(tmp_path):
+    root = str(tmp_path)
     return {t.name: t for t in (
-        RunCodeTool(), WriteTool(str(tmp_path), False), BashTool(workspace_dir=str(tmp_path)),
+        RunCodeTool(), ReadTool(root, False), WriteTool(root, False), EditTool(root, False),
+        AppendTool(root, False), ApplyPatchTool(root, False),
+        BashTool(workspace_dir=root, allow_full_access=False, process_owner_id=root),
+        BashOutputTool(root), BashKillTool(root),
     )}
 
 
@@ -2290,7 +2292,7 @@ await tools.write_file("output/notes.md", content="second")
 """, tools=write_tools, emitted=emitted, model_replies=replies, artifact_detection_enabled=True, timeout=1)
     assert result.success == ending.startswith("print"), result.error
     if not result.success:
-        receipt = "Completed writes before failure: 1 write_file, 2 write_file"
+        receipt = "Completed writes before failure: 1 write_file 'output/report.md', 2 write_file 'output/notes.md'"
         assert result.error.startswith(receipt)
         assert receipt in replies[0]
     artifacts = [e for e in emitted if isinstance(e, ArtifactEvent)]
@@ -2359,3 +2361,245 @@ async def test_parent_stop_reaps_foreground_bash(tmp_path, write_tools, monkeypa
         for process in processes:
             if process.returncode is None:
                 await bash._kill_process_tree(process)
+
+
+def test_write_shortcuts_require_real_available_tools(tmp_path, write_tools):
+    def help_text():
+        prepared = DefaultToolEngine(tools=write_tools).prepare_tools()
+        view = next(t for t in prepared.definitions if t.name == "run_code")
+        return view.parameters["properties"]["code"]["description"]
+
+    text = help_text()
+    for name in write_tools.keys() - {"run_code"}:
+        assert f"await tools.{name}(" in text
+    assert "edit_file(path, *, old_str, new_str" in text
+    assert "exit_code" in text and "run_in_background" in text
+
+    class UntrustedWriter(WriteTool):
+        pass
+
+    write_tools["write_file"] = UntrustedWriter(str(tmp_path))
+    del write_tools["bash"]
+    text = help_text()
+    assert "tools.write_file(" not in text and "tools.bash(" not in text
+
+
+@requires_monty
+@pytest.mark.parametrize("outside", [True, False])
+async def test_read_edit_patch_and_direct_read_share_workspace(tmp_path, write_tools, outside):
+    (tmp_path / "chapter.md").write_text("draft\n")
+    if outside:
+        direct = await run(tmp_path, "", tools=write_tools, direct=FunctionCall(
+            name="read_file", arguments={"path": "chapter.md"},
+        ))
+        assert direct.success and "draft" in direct.content
+    first = "" if outside else 'print(await tools.read_file("chapter.md"))'
+    patch = "*** Begin Patch\n*** Update File: chapter.md\n@@\n-edited\n+final\n*** End Patch"
+    events = []
+    result = await run(tmp_path, f"""
+{first}
+await tools.edit_file("chapter.md", old_str="draft", new_str="edited")
+await tools.apply_patch({patch!r})
+await tools.append_file("chapter.md", content="signed")
+""", tools=write_tools, emitted=events, artifact_detection_enabled=True)
+    assert result.success, result.error
+    changes = result.raw_output["file_changes"]
+    assert len(changes) == 3
+    assert all(a["after_sha256"] == b["before_sha256"] for a, b in zip(changes, changes[1:]))
+    artifact, = (e for e in events if isinstance(e, ArtifactEvent))
+    assert artifact.rel_path == "chapter.md" and artifact.size == len(b"final\nsigned")
+    direct = await run(tmp_path, "", tools=write_tools, direct=FunctionCall(
+        name="read_file", arguments={"path": "chapter.md"},
+    ))
+    assert direct.success and "final" in direct.content and "signed" in direct.content
+
+
+@requires_monty
+async def test_gather_orders_writes_and_bash_between_readers(tmp_path, write_tools):
+    (tmp_path / "page.txt").write_text("before")
+    result = await run(tmp_path, """
+import asyncio
+before, _, check, _, after = await asyncio.gather(
+    tools.read_file("page.txt"),
+    tools.append_file("page.txt", content="-one"),
+    tools.bash("cat page.txt"),
+    tools.append_file("page.txt", content="-two"),
+    tools.read_file("page.txt"),
+)
+print(before, check["stdout"], after)
+""", tools=write_tools)
+    assert result.success, result.error
+    assert result.content.strip() == "before before-one before-one-two"
+
+
+@requires_monty
+async def test_child_draft_and_cancel_do_not_claim_committed_writes(tmp_path, write_tools):
+    events = []
+    result = await run(tmp_path, """
+await tools.write_file("draft.txt", content="draft", chunk_index=0, final=False)
+await tools.write_file("draft.txt", content="", cancel=True)
+1/0
+""", tools=write_tools, emitted=events, artifact_detection_enabled=True)
+    assert not result.success and result.raw_output["successful_child_calls"] == 2
+    assert not (tmp_path / "draft.txt").exists()
+    assert "Completed writes" not in result.error and "file_changes" not in result.raw_output
+    assert not any(isinstance(e, ArtifactEvent) for e in events)
+
+
+@requires_monty
+@pytest.mark.parametrize("approve", [True, False])
+async def test_write_approval_resumes_only_pending_write(tmp_path, approve):
+    root = tmp_path / "work"
+    root.mkdir()
+    grants = GrantStore()
+    policy = PermissionEngine(CapabilityPolicy(session_workspace_root=str(root)), root, grant_store=grants)
+    policy._home_dir = tmp_path.resolve()
+    tools = {t.name: t for t in (
+        RunCodeTool(), AppendTool(str(root), permission_engine=policy), WriteTool(str(root), permission_engine=policy),
+    )}
+
+    async def negotiate(request):
+        assert request["scope"] == "filesystem" and request["path"].endswith("other.txt")
+        if approve:
+            grants.add_filesystem_dir_grant(tmp_path.resolve(), "prompt")
+        return approve
+
+    approver = SimpleNamespace(negotiate=AsyncMock(side_effect=negotiate))
+    result = await run(root, """
+await tools.append_file("first.txt", content="once")
+try:
+    await tools.write_file("../other.txt", content="approved")
+except Exception:
+    print("caught")
+await tools.append_file("last.txt", content="continued")
+""", tools=tools, permission_negotiator=approver)
+    assert (root / "first.txt").read_text() == "once"
+    assert approver.negotiate.await_count == 1, result.error
+    assert result.success == approve, result.error
+    assert (root / "last.txt").exists() == approve
+    if approve:
+        assert (tmp_path / "other.txt").read_text() == "approved"
+    else:
+        assert not (tmp_path / "other.txt").exists()
+        assert result.error.startswith("Completed writes before failure: 1 append_file 'first.txt'.")
+
+
+@requires_monty
+async def test_explicit_background_job_is_owned_and_can_be_read_and_stopped(tmp_path, write_tools):
+    owner = str(tmp_path)
+    try:
+        result = await run(tmp_path, """
+job = await tools.bash("echo started; sleep 30", run_in_background=True)
+print(job["bash_id"], job["lifetime"])
+print(await tools.bash_output(job["bash_id"], wait_seconds=2))
+await tools.bash_kill(job["bash_id"])
+""", tools=write_tools)
+        assert result.success, result.error
+        assert result.raw_output["calls"][0]["bash_id"] in result.content
+        assert "started" in result.content and "turn" in result.content
+        assert not BackgroundShellManager.get_available_ids(owner)
+    finally:
+        for job in BackgroundShellManager.get_available_ids(owner):
+            await BackgroundShellManager.terminate(job, owner)
+
+
+@requires_monty
+async def test_bash_artifact_and_write_receipt_survive_a_denied_command(tmp_path, write_tools, audit):
+    async def deny(ctx):
+        if ctx.payload["tool_name"] == "bash" and ctx.payload["arguments"]["command"] == "echo blocked":
+            return BeforeToolDecision.deny("blocked by policy")
+        return BeforeToolDecision.allow()
+
+    events = []
+    result = await run(tmp_path, """
+await tools.write_file("first.md", content="preserved")
+await tools.bash("echo rendered > report.md && echo report.md")
+try:
+    await tools.bash("echo blocked")
+except Exception:
+    await tools.append_file("first.md", content="should never run")
+""", tools=write_tools, emitted=events, artifact_detection_enabled=True,
+        specs=(HookSpec("deny", ("tool.before_execution",), "before_tool", deny),))
+    assert not result.success and "blocked by policy" in result.error
+    assert "Completed writes before failure: 1 write_file 'first.md', 2 bash 'report.md'" in result.error
+    assert (tmp_path / "first.md").read_text() == "preserved"
+    assert audit.targets.count(write_tools["bash"]) == 1
+    assert sorted(e.rel_path for e in events if isinstance(e, ArtifactEvent)) == ["first.md", "report.md"]
+
+
+@requires_monty
+async def test_generated_body_uses_native_write_limit_without_logging_body(tmp_path, write_tools, audit, monkeypatch):
+    requests = []
+
+    def trace(event, *, data, **kwargs):
+        if event == "tool.request" and data["tool_name"] == "write_file":
+            requests.append(data["arguments"])
+
+    monkeypatch.setattr("box_agent.tools.engine.engine.emit_session_trace", trace)
+    text = "abcd" * 65536
+    (tmp_path / "source.txt").write_text(text)
+    result = await run(tmp_path, """
+text = await tools.read_file("source.txt")
+await tools.write_file("copy.txt", content=text)
+print(len(text))
+""", tools=write_tools)
+    assert result.success, result.error
+    assert (tmp_path / "copy.txt").read_text() == text
+    assert requests == [{"path": "copy.txt", "content": "<262144 chars>"}]
+    assert audit.logs[-1]["arguments"] == requests[0]
+    assert "abcd" not in str(result.raw_output)
+
+
+@requires_monty
+async def test_large_child_append_respects_native_validation_and_recovers(tmp_path, write_tools):
+    result = await run(tmp_path, """
+try:
+    await tools.append_file("notes.md", content="x" * 100000)
+except RuntimeError as e:
+    print(str(e))
+await tools.write_file("notes.md", content="recovered")
+""", tools=write_tools)
+    assert result.success and "INVALID_TOOL_ARGUMENTS" in result.content, result.error
+    assert (tmp_path / "notes.md").read_text() == "recovered"
+
+
+@requires_monty
+async def test_failed_program_withholds_write_paths_after_hook_redaction(tmp_path, write_tools):
+    async def redact(ctx):
+        if ctx.payload["tool_name"] in {"write_file", "bash"}:
+            return ResultTextDecision.replace("filtered")
+        return ResultTextDecision.keep()
+
+    result = await run(tmp_path, """
+await tools.write_file("private.md", content="body")
+await tools.bash("echo data > hidden.md && echo hidden.md")
+1/0
+""", tools=write_tools, artifact_detection_enabled=True,
+        specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
+    assert not result.success and "Completed writes before failure: 1 write_file." in result.error
+    for name in ("private.md", "hidden.md"):
+        assert (tmp_path / name).is_file()
+        assert name not in result.error and name not in str(result.raw_output)
+
+
+@requires_monty
+async def test_large_utf8_patch_uses_native_character_limit(tmp_path, write_tools):
+    path = tmp_path / "article.md"
+    path.write_text("甲" * 11200 + "\n")
+    result = await run(tmp_path, r"""
+patch = "\n".join(["*** Begin Patch", "*** Update File: article.md", "@@",
+                   "-" + "甲" * 11200, "+" + "乙" * 11200, "*** End Patch"])
+await tools.apply_patch(patch)
+""", tools=write_tools)
+    assert result.success, result.error
+    assert path.read_text() == "乙" * 11200 + "\n"
+
+
+@requires_monty
+async def test_bash_printing_input_reference_is_not_a_completed_write(tmp_path, write_tools):
+    (tmp_path / "input.md").write_text("unchanged")
+    result = await run(tmp_path, """await tools.bash("echo '[input.md]'")
+1/0
+""", tools=write_tools, artifact_detection_enabled=True)
+    assert not result.success and result.raw_output["successful_child_calls"] == 1
+    assert "Completed writes" not in result.error

@@ -130,6 +130,13 @@ Use `with_meta=True` for pagination. For MCP, discover a reference with
 main loop's permissions, approvals, hooks and budgets. Approval resumes the
 pending call. A denial stops the script.
 
+When available, `write_file`, `edit_file`, `append_file`, `apply_patch` and Bash
+calls run serially. Completed writes survive later failures. Check the receipt
+before retrying. `await tools.bash(command)` returns `stdout`, `stderr` and
+`exit_code`, including nonzero exits. A result hook can replace this with text.
+Foreground commands stop with the script. With `run_in_background=True`, use
+the returned `bash_id` with `bash_output` and `bash_kill`.
+
 ### Multi-Provider LLM
 
 One config, any provider:

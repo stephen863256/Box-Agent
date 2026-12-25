@@ -438,6 +438,9 @@ class DefaultToolEngine:
             "user_visible": call.user_visible,
         }
         if call.parent_tool_call_id is not None:
+            from .nested import child_argument_summary
+
+            trace["arguments"] = child_argument_summary(call.name, call.arguments)
             trace["parent_tool_call_id"] = call.parent_tool_call_id
             trace["user_visible"] = False
         if call.parallel:
@@ -593,6 +596,14 @@ class DefaultToolEngine:
         )
         if changed and not intermediate:
             self._budget.observe_generated_files(changed, workspace_dir=self._context.workspace_dir)
+            if call.parent_tool_call_id and self._context.workspace_dir:
+                from .nested import ChildReply
+
+                reply = call.child_result
+                if isinstance(reply, ChildReply) and reply.write_paths is not None:
+                    root = Path(self._context.workspace_dir).resolve()
+                    reply.write_paths = sorted(p.relative_to(root).as_posix() for p in changed if p.is_relative_to(root))
+                    reply.write_completed = bool(reply.write_paths)
         # Observe after discovery so render words in a generator cannot count
         # that same invocation as both an independent check and a repair.
         self._budget.observe_completed_call(
@@ -825,7 +836,7 @@ class DefaultToolEngine:
     async def _deliver_child(
         self, call: ToolCallRecord, scope: ChildToolScope, data: ToolResultPipelineInput, suppressed: bool,
     ) -> ToolResultPipelineOutcome:
-        from .nested import child_reply
+        from .nested import ChildReply, child_argument_summary, child_reply
 
         # Dedupe and bind without suspending between reading and updating seen keys.
         prepared = prepare_tool_result(data)
@@ -840,7 +851,7 @@ class DefaultToolEngine:
             call.execution_result is not None and data.visible_content != call.execution_result.content
         )
         arguments = {} if modified else call.arguments
-        if call.executed and reply.success and call.name in WORKSPACE_MUTATING_TOOLS:
+        if call.executed and isinstance(reply, ChildReply) and reply.success and call.name in WORKSPACE_MUTATING_TOOLS:
             raw = data.result.raw_output or {}
             # Accepting a draft chunk, cancelling it or matching an unchanged
             # edit does not commit a file. Keep the native receipt order.
@@ -848,8 +859,13 @@ class DefaultToolEngine:
                 raw.get("type") in {"artifact", "intermediate_asset"}
                 or (call.name == "apply_patch" and bool(raw.get("files_changed")))
             )
-            if not modified and raw.get("file_changes_version") == 2:
-                scope.file_changes.extend(raw["file_changes"])
+            if not modified:
+                reply.write_paths = []
+                if raw.get("file_changes_version") == 2:
+                    scope.file_changes.extend(raw["file_changes"])
+                    reply.write_paths = [change["path"] for change in raw["file_changes"]]
+                elif reply.write_completed and isinstance(arguments.get("path"), str):
+                    reply.write_paths = [arguments["path"]]
         if (call.name in {"web_search", "web_extract"} and call.executed
                 and reply.success and reply.content and not suppressed):
             source = {"tool": call.name, "child_call_id": call.call_id}
@@ -869,7 +885,8 @@ class DefaultToolEngine:
         def finalize() -> ToolResultPipelineOutcome:
             if self._context.logger:
                 try:
-                    self._log_result(replace(call, arguments=arguments), filtered)
+                    diagnostic = child_argument_summary(call.name, arguments)
+                    self._log_result(replace(call, arguments=diagnostic), filtered)
                 except Exception:
                     _log.warning("Child tool result logging failed for %s", call.call_id)
             return finish_tool_result(audit, prepared)

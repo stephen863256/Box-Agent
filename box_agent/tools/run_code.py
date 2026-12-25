@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 from .base import EventEmittingTool, ToolInvocationContext, ToolInvocationRejected, ToolResult
 from .engine.contracts import PreparedTools, ToolDefinitionView
-from .engine.nested import SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts
+from .engine.nested import (
+    FILE_BODY_FIELDS, SHORTCUTS, ChildReply, ChildToolScope, available_shortcuts, child_argument_summary,
+)
 
 if TYPE_CHECKING:
     from pydantic_monty import AsyncMontySession
@@ -62,12 +64,17 @@ def _signature(name: str, schema: dict[str, Any]) -> str:
         optional = [key for key in ("offset", "limit") if key in optional]
     elif name == "query_jsonl":
         optional = [key for key in ("fields", "where", "limit") if key in optional]
-    keywords.extend(f"{key}=?" for key in optional[:2 if name == "read_file" else 3])
+    if name not in {"write_file", "bash"}:
+        optional = optional[:3]
+    keywords.extend(f"{key}=?" for key in optional)
     if name in {"read_file", "glob"}:
         keywords.append("with_meta=False")
     if keywords:
         args.extend(["*", *keywords])
-    result = {"text": "str", "paths": "list[str]", "json": "JSON or str", "search": "JSON or str"}[spec.result]
+    result = {
+        "text": "str", "paths": "list[str]", "json": "JSON or str", "search": "JSON or str",
+        "bash": "dict or filtered str",
+    }[spec.result]
     if name == "read_file":
         result = "str or dict (with_meta=True)"
     elif name == "glob":
@@ -141,6 +148,18 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
             "next_byte_offset. Continue with offset or byte_offset before parsing. "
             "If a hook replaces the page, has_more is None and text is the filtered result.",
         ])
+    if FILE_BODY_FIELDS.keys() & set(names):
+        lines.append("File writes run serially. Pass content and replacements by keyword.")
+    if "write_file" in names or "append_file" in names:
+        lines.append(r'For long text use content="\n".join(lines).')
+    if "edit_file" in names:
+        lines.append("Read before editing. Match old_str exactly, including whitespace.")
+    if "bash" in names:
+        lines.append(
+            "Bash runs serially. Check stdout, stderr and exit_code (including nonzero exits). "
+            "Foreground commands stop with the script. Only run_in_background=True starts a managed job "
+            "and returns bash_id, status and lifetime."
+        )
     if "glob" in names:
         lines.append("glob returns bounded paths. Use with_meta=True for paths and truncated.")
     if "web_search" in names:
@@ -179,7 +198,7 @@ def _host_error(name: str, args: tuple[Any, ...]) -> str:
     if name == "import" and args and isinstance(args[0], str):
         module = args[0][:64]
         hint = {
-            "subprocess": "Shell execution is blocked. Do not retry denied commands.",
+            "subprocess": "Use await tools.bash(command) only if offered. Do not retry denied commands.",
             "glob": "Use await tools.glob(pattern) only if offered.",
             "xml": "Use await tools.read_file(path) for text inspection only. XML validation needs a parser.",
             "difflib": "Compare the lines returned by await tools.read_file(path) with Python built-ins.",
@@ -249,8 +268,8 @@ class _ChildProgress:
             status += " No rollback. Do not replay completed actions or retry denied calls.\n"
             status += ", ".join(f"{i} {c['name']} {c['status']}" for i, c in enumerate(self.calls, 1))
         writes = [
-            f"{i} {call['name']}" for i, call in enumerate(self.calls, 1)
-            if call.get("write_completed")
+            f"{i} {call['name']}" + (" " + ", ".join(map(repr, call["paths"])) if call.get("paths") else "")
+            for i, call in enumerate(self.calls, 1) if call.get("write_completed")
         ]
         error = f"{message}\n{status}"
         jobs = [c["bash_id"] for c in self.calls if "bash_id" in c]
@@ -312,21 +331,32 @@ def monty_binary() -> Path | None:
     return None
 
 
-def _request(name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    # Bound guest-controlled data before copying it to hooks and session traces.
+def _check_arguments(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
     if len(json.dumps([args, kwargs], allow_nan=False, ensure_ascii=False).encode()) > 64 * 1024:
         raise OverflowError("Child arguments exceed 64 KiB")
+
+
+def _request(
+    name: str, args: tuple[Any, ...], kwargs: dict[str, Any], refs: Mapping[str, str],
+) -> tuple[str, dict[str, Any]]:
     if name == "call":
         if len(args) != 2 or kwargs or not isinstance(args[0], str) or not isinstance(args[1], dict):
             raise ValueError("Use await tools.call(tool_ref, arguments_dict)")
+        summary = child_argument_summary(refs.get(args[0], ""), args[1])
+        _check_arguments((args[0], summary), kwargs)
         return "call_tool", {"tool_ref": args[0], "arguments_json": json.dumps(args[1], allow_nan=False)}
     key = SHORTCUTS[name].first
     if key is None and args:
         raise ValueError(f"tools.{name} takes no positional arguments")
     if len(args) > 1 or (args and key in kwargs):
         raise ValueError(f"tools.{name} accepts only {key} positionally")
+    if name not in FILE_BODY_FIELDS:
+        _check_arguments(args, kwargs)
     if args:
         kwargs[key] = args[0]
+    if name in FILE_BODY_FIELDS:
+        # Normalize positional patches before excluding the natively limited body.
+        _check_arguments((), child_argument_summary(name, kwargs))
     return name, kwargs
 
 
@@ -386,6 +416,8 @@ async def _dispatch_child(
     record["status"] = "ok"
     if isinstance(result, ChildReply) and result.write_completed:
         record["write_completed"] = True
+        if result.write_paths:
+            record["paths"] = result.write_paths
     if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
         if bash_id := result.program_data.get("bash_id"):
             record["bash_id"] = bash_id
@@ -405,8 +437,7 @@ class RunCodeTool(EventEmittingTool):
         "totals or filter large results before they enter the conversation. Await every tool. "
         "Use one tool's result in the next call and print only the findings or totals. "
         "Prefer direct tools for a single lookup or full output. "
-        "All external access goes through tools. Never use this as a "
-        "shell or fallback for denied commands. See code for examples."
+        "All external access goes through available tools. Never retry denied commands. See code for examples."
     )
     parameters = {
         "type": "object",
@@ -418,8 +449,8 @@ class RunCodeTool(EventEmittingTool):
                     "Use try/except (FileNotFoundError, RuntimeError) per item to skip missing files, "
                     "invalid arguments, duplicate queries, failed pages or MCP tool errors. "
                     "Report verification challenges and skip them. "
-                    "No open(), direct filesystem, network, shell, pathlib I/O, os.listdir(), "
-                    f"subprocess or tools.bash(). Use json, re or time.sleep ({_MAX_SLEEP_SECONDS} seconds total). "
+                    "No open(), pathlib I/O, os.listdir(), subprocess or direct network or shell access. "
+                    f"Use json, re or time.sleep ({_MAX_SLEEP_SECONDS} seconds total). "
                     "xml, lxml, PIL, glob and difflib are unavailable. "
                     "Use only the listed shortcuts. JSON tools can return filtered text. "
                     "Each run starts fresh. Up to 50 calls share the task budget. "
@@ -512,6 +543,7 @@ class RunCodeTool(EventEmittingTool):
     ) -> ToolResult:
         import pydantic_monty as monty
 
+        refs = dispatch.prepared.route_refs if isinstance(dispatch, ChildToolScope) else {}
         pending: dict[int, asyncio.Task[dict[str, Any]]] = {}
         try:
             state = await session.feed_start(code + "\n_unawaited_tools != []", print_callback=progress.collect)
@@ -550,7 +582,7 @@ class RunCodeTool(EventEmittingTool):
                     return progress.failure("run_code child call limit reached", keep_output=True)
                 name = state.function_name.removeprefix("tools.")
                 try:
-                    tool, args = _request(name, state.args, state.kwargs)
+                    tool, args = _request(name, state.args, state.kwargs, refs)
                     with_meta = name in {"read_file", "glob"} and args.pop("with_meta", False)
                     if not isinstance(with_meta, bool):
                         raise ValueError(f"{name} with_meta must be a boolean")
@@ -558,9 +590,7 @@ class RunCodeTool(EventEmittingTool):
                     progress.calls.append({"name": name, "status": "failed"})
                     state = await state.resume({"exception": RuntimeError(f"INVALID_TOOL_ARGUMENTS: {exc}")})
                     continue
-                label = name
-                if name == "call" and isinstance(dispatch, ChildToolScope):
-                    label = dispatch.prepared.route_refs.get(args["tool_ref"], name)
+                label = refs.get(args["tool_ref"], name) if name == "call" else name
                 record = {"name": label, "status": "unconfirmed"}
                 progress.calls.append(record)
                 pending[state.call_id] = group.create_task(

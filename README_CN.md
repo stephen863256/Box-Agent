@@ -103,6 +103,12 @@ print([len(page) for page in pages])
 获取引用，再在脚本内用 `await tools.call(ref, args)` 调用。子调用沿用主循环的权限、
 审批、Hook 和预算。批准后继续执行等待中的调用，拒绝后脚本停止。
 
+当本轮提供 `write_file`、`edit_file`、`append_file`、`apply_patch` 和 Bash 工具时，
+脚本会串行执行这些调用。后续失败不会回滚已完成的写入，重试前先看回执。
+`await tools.bash(command)` 返回 `stdout`、`stderr` 和 `exit_code`，退出码非零时也会返回。
+若 Hook 改写了结果，脚本只收到过滤后的文本。前台命令随脚本停止。
+显式传入 `run_in_background=True` 时，可用返回的 `bash_id` 调用 `bash_output` 和 `bash_kill`。
+
 ### 多 LLM 提供商
 
 一份配置，任意切换：

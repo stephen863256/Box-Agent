@@ -14,14 +14,16 @@ from ...events import ArtifactEvent
 from ...mcp_servers.web_extract import WebExtractTool
 from ...schema import FunctionCall, ToolCall
 from ..base import Tool, ToolInvocationRejected, ToolResult
-from ..bash_tool import BashOutputTool
+from ..bash_tool import BashKillTool, BashOutputTool, BashTool
+from ..file.apply_patch_tool import ApplyPatchTool
 from ..file.email_tool import ReadEmailTool
 from ..file.jsonl_tool import JsonlQueryTool
 from ..file.read_tool import MissingFileResult, ReadTool, _program_read_window
 from ..file.validate_table_tool import ValidateTableTool
-from ..file_tools import SearchFilesTool
+from ..file_tools import AppendTool, EditTool, SearchFilesTool, WriteTool
 from ..image_inspection_tool import ImageInspectionTool
 from ..jupyter_tool import SandboxStatusTool
+from ..local_tool_exposure import WORKSPACE_MUTATING_TOOLS
 from ..mcp_bootstrap import is_default_hosted_search_url
 from ..mcp_loader import MCPTool, _public_mcp_tool_name
 from ..memory_tool import (
@@ -36,6 +38,23 @@ from .call_contracts import ToolCallRecord
 from .contracts import PreparedTools
 
 
+FILE_BODY_FIELDS = {
+    "write_file": ("content",), "append_file": ("content",),
+    "edit_file": ("old_str", "new_str"), "apply_patch": ("patch",),
+}
+
+
+def child_argument_summary(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Leave generated file bodies to the native validators, outside diagnostics."""
+    fields = FILE_BODY_FIELDS.get(name)
+    if not fields:
+        return arguments
+    return {
+        key: f"<{len(value)} chars>" if key in fields and isinstance(value, str) else value
+        for key, value in arguments.items()
+    }
+
+
 class Shortcut(NamedTuple):
     first: str | None
     targets: tuple[type[Tool], ...]
@@ -45,6 +64,10 @@ class Shortcut(NamedTuple):
 # The guest API, help text and host admission all use the same definitions.
 SHORTCUTS = {
     "read_file": Shortcut("path", (ReadTool,)),
+    "write_file": Shortcut("path", (WriteTool,)),
+    "edit_file": Shortcut("path", (EditTool,)),
+    "append_file": Shortcut("path", (AppendTool,)),
+    "apply_patch": Shortcut("patch", (ApplyPatchTool,)),
     "query_jsonl": Shortcut("path", (JsonlQueryTool,), "json"),
     "glob": Shortcut("pattern", (GlobTool,), "paths"),
     "grep": Shortcut("pattern", (GrepTool,)),
@@ -59,7 +82,9 @@ SHORTCUTS = {
     "todo_read": Shortcut("todo_id", (TodoReadTool,)),
     "goal_read": Shortcut(None, ()),  # The owning Agent loads tools during startup.
     "sandbox_status": Shortcut(None, (SandboxStatusTool,)),
+    "bash": Shortcut("command", (BashTool,), "bash"),
     "bash_output": Shortcut("bash_id", (BashOutputTool,)),
+    "bash_kill": Shortcut("bash_id", (BashKillTool,)),
     "memory_read": Shortcut("path", (MemoryReadTool, ExternalMemoryReadTool)),
     "memory_search": Shortcut("query", (MemorySearchTool, ExternalMemorySearchTool, DesktopMemoryTool)),
     "memory_list_corrections": Shortcut("status", (MemoryListCorrectionsTool,)),
@@ -213,7 +238,8 @@ class ChildToolScope:
                 "CHILD_TOOL_UNAVAILABLE", error or f"{actual} is not available to run_code",
             )
         # Only classify shortcuts after the target and hosted namespace checks.
-        call.parallel = actual in _PARALLEL_READS or getattr(target, "parallel_safe", False)
+        exclusive = actual in WORKSPACE_MUTATING_TOOLS or actual in {"bash_output", "bash_kill"}
+        call.parallel = not exclusive and (actual in _PARALLEL_READS or getattr(target, "parallel_safe", False))
         args = call.arguments
         if name == "read_file" and actual == "read_file":
             _program_read_window.set((call.call_id, 256 * 1024))
@@ -230,6 +256,7 @@ class ChildReply(ToolResult):
 
     result_kind: str
     write_completed: bool = False
+    write_paths: list[str] | None = None
     page: dict[str, Any] | None = None
 
 
@@ -341,12 +368,13 @@ def child_reply(
                           page={"truncated": bool(raw.get("truncated"))})
     if call.name == "read_file" and call.requested_name == "read_file":
         return _read_page(result, content)
+    if call.name == "bash":
+        return ChildReply(success=True, content=content, result_kind="bash", program_data=result.program_data)
     if call.requested_name == "call_tool":
         # Preserve text for existing shortcut references. Never use raw MCP
         # structuredContent here: it has not passed through result-text hooks.
         kind = "mcp" if call.name not in SHORTCUTS else "text"
     else:
         kind = SHORTCUTS[call.name].result
-    use_data = call.name == "bash" or (call.requested_name != "call_tool" and call.name != "web_search")
-    data = result.program_data if use_data else None
+    data = result.program_data if call.requested_name != "call_tool" and call.name != "web_search" else None
     return ChildReply(success=True, content=content, result_kind=kind, program_data=data)
