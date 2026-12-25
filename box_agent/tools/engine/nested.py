@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -129,34 +129,37 @@ class ChildToolScope:
     dispatch: Callable[[ChildToolScope, str, dict[str, Any]], Awaitable[ToolResult]]
     slots: asyncio.Semaphore
     search_slots: asyncio.Semaphore
-    state: asyncio.Lock = field(default_factory=asyncio.Lock)
+    web_results: list[dict[str, Any]]
+    audit: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _approval: asyncio.Lock = field(default_factory=asyncio.Lock)
     _admission: asyncio.Lock = field(default_factory=asyncio.Lock)
     _readers: set[asyncio.Task[Any]] = field(default_factory=set)
     script_timeout: asyncio.Timeout | None = None
 
-    @contextmanager
-    def approval_wait(self) -> Iterator[None]:
-        """Only human wait time is excluded. The state lock serializes prompts."""
-        timer = self.script_timeout
-        deadline = timer.when() if timer is not None else None
-        if timer is None or deadline is None or timer.expired():
-            yield
-            return
-        loop = asyncio.get_running_loop()
-        remaining = deadline - loop.time()
-        timer.reschedule(None)
-        try:
-            yield
-        finally:
-            timer.reschedule(loop.time() + remaining)
+    @asynccontextmanager
+    async def approval_wait(self) -> AsyncIterator[None]:
+        """One prompt at a time owns the shared timer, without blocking sibling commits."""
+        async with self._approval:
+            timer = self.script_timeout
+            deadline = timer.when() if timer is not None else None
+            if timer is None or deadline is None or timer.expired():
+                yield
+                return
+            loop = asyncio.get_running_loop()
+            remaining = deadline - loop.time()
+            timer.reschedule(None)
+            try:
+                yield
+            finally:
+                timer.reschedule(loop.time() + remaining)
 
     @asynccontextmanager
     async def schedule(self, call: ToolCallRecord, start: AsyncIterator[Any]) -> AsyncIterator[None]:
         """Order admissions and exclusive calls, leaving only tool I/O concurrent."""
         async with self._admission:
-            async with self.state:
-                async for _ in start:
-                    pass  # Only the parent emits public events.
+            # Admission is ordered. Sibling result hooks do not need this lock.
+            async for _ in start:
+                pass  # Only the parent emits public events.
             if not call.allowed:
                 # Deliver a rejection immediately, even while earlier calls are running.
                 yield

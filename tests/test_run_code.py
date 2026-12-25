@@ -3,21 +3,28 @@
 import asyncio
 import json
 import shutil
+import threading
 from collections import OrderedDict
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from box_agent.config import Config, ToolLimitsConfig
-from box_agent.events import PermissionRequestEvent, ToolCallResult
+from box_agent.correction import CorrectionNotice
+from box_agent.events import PermissionRequestEvent, ToolCallResult, WebSearchEvent
 from box_agent.kernel.hook_types import BeforeToolDecision, ResultTextDecision
 from box_agent.plugins.descriptors import PluginDescriptor
 from box_agent.plugins.hooks import HookProviderPort, HookSpec
 from box_agent.runtime import invoke_tool_with_permissions, run_agent_loop
 from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
+from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools import run_code
 from box_agent.tools.base import ToolInvocationContext, ToolResult
+from box_agent.tools.engine import results as result_pipeline
+from box_agent.tools.engine.call_contracts import ToolStepSummary
 from box_agent.tools.engine.engine import DefaultToolEngine
 from box_agent.tools.engine.nested import SHORTCUTS
 from box_agent.tools.file import JsonlQueryTool, ReadTool
@@ -41,7 +48,8 @@ from tests.test_video_tool import media as video_media
 requires_monty = pytest.mark.skipif(monty_binary() is None, reason="install the run-code extra")
 
 
-async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=60, **kwargs):
+async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=60,
+              direct=None, **kwargs):
     class Model:
         first = True
 
@@ -49,7 +57,7 @@ async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitt
             if self.first:
                 self.first = False
                 yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=[
-                    ToolCall(id="parent", type="function", function=FunctionCall(
+                    ToolCall(id="parent", type="function", function=direct or FunctionCall(
                         name="run_code", arguments={"description": "test", "code": code, "timeout": timeout},
                     )),
                 ])
@@ -1763,3 +1771,497 @@ async def test_gather_stops_before_dispatching_call_51():
     assert not result.success and "child call limit" in result.error
     assert result.raw_output["child_calls"] == 50
     assert dispatch.await_count <= 50
+
+
+@requires_monty
+async def test_child_approval_does_not_block_sibling_completion_or_retry_io(tmp_path, monkeypatch, audit):
+    reader = ReadTool(str(tmp_path), False)
+    approval_started, sibling_finished = asyncio.Event(), asyncio.Event()
+    retry_started, other_finished = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def read(args, *, context):
+        path = args["path"]
+        calls.append(path)
+        if path == "pending":
+            if calls.count(path) == 1:
+                return ToolResult(success=False, permission_request={"scope": "test"})
+            retry_started.set()
+            await asyncio.wait_for(other_finished.wait(), 2)
+        elif path == "sibling":
+            await approval_started.wait()
+        else:
+            await retry_started.wait()
+        return ToolResult(success=True, content=path)
+
+    async def finished(ctx):
+        if ctx.payload["tool_name"] == "read_file":
+            if ctx.payload["content"] == "sibling":
+                sibling_finished.set()
+            if ctx.payload["content"] == "other":
+                other_finished.set()
+
+    async def approve(request):
+        approval_started.set()
+        await asyncio.wait_for(sibling_finished.wait(), 2)
+        return True
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    result = await asyncio.wait_for(run(tmp_path, """
+import asyncio
+print(await asyncio.gather(*(tools.read_file(p) for p in ["pending", "sibling", "other"])))
+""", tools={"run_code": RunCodeTool(), "read_file": reader}, max_parallel_tools=2,
+        specs=(audit.hook, HookSpec("audit", ("tool.finished",), "observer", finished)),
+        permission_negotiator=SimpleNamespace(negotiate=approve)), 7)
+    assert result.success, result.error
+    assert result.content.strip() == "['pending', 'sibling', 'other']"
+    assert sorted(calls) == ["other", "pending", "pending", "sibling"]
+    assert len(audit.traces) == len(audit.observed) == len(audit.logs) == len(audit.finished) == 3
+    assert sorted(row["result_content"] for row in audit.logs) == ["other", "pending", "sibling"]
+    assert len({tid for tid, _ in audit.traces}) == 3
+
+
+@requires_monty
+async def test_parallel_child_approvals_keep_one_prompt_and_pause_timer(tmp_path, monkeypatch):
+    reader = ReadTool(str(tmp_path), False)
+    first = set()
+    prompts = []
+    active = peak = 0
+
+    async def read(args, *, context):
+        path = args["path"]
+        if path not in first:
+            first.add(path)
+            return ToolResult(success=False, permission_request={"scope": "test", "path": path})
+        return ToolResult(success=True, content=path)
+
+    async def approve(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        prompts.append(request["path"])
+        await asyncio.sleep(0.6)
+        active -= 1
+        return True
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    result = await asyncio.wait_for(run(tmp_path, """
+import asyncio
+print(await asyncio.gather(tools.read_file("a"), tools.read_file("b")))
+""", tools={"run_code": RunCodeTool(), "read_file": reader}, timeout=1, max_parallel_tools=2,
+        permission_negotiator=SimpleNamespace(negotiate=approve)), 6)
+    assert result.success, result.error
+    assert peak == 1 and sorted(prompts) == ["a", "b"]
+
+
+@requires_monty
+@pytest.mark.parametrize("ending", ["", "1 / 0", "import time\ntime.sleep(2)"])
+async def test_child_web_index_recovers_filtered_sources_after_script_ends(tmp_path, ending):
+    tools = web_tools()
+    replies = []
+    storage = ToolResultStorage(tmp_path / "sessions")
+    result = await run(tmp_path, """
+hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
+print(hit["reference_tag"])
+await tools.web_extract(hit["Url"])
+""" + ending, tools=tools, session_id="web-test", tool_result_storage=storage,
+        timeout=1 if "sleep" in ending else 60, model_replies=replies)
+    assert result.success == (not ending)
+    if "sleep" in ending:
+        assert "timed out" in result.error
+    assert len(replies) == 1 and "article" not in replies[0] and "Summary" not in replies[0]
+    index, = (tmp_path / "sessions/web-test/tool-results").glob("*-web-index.json")
+    assert str(index) in replies[0]
+    search, page = json.loads(index.read_text())
+    assert search["tool"] == "web_search" and search["query"] == "example"
+    assert page["tool"] == "web_extract" and page["url"] == "https://example.com"
+    assert search["child_call_id"] != page["child_call_id"]
+    hit = json.loads(Path(search["path"]).read_text())["Result"]["WebResults"][0]
+    assert hit["Snippet"] == "Summary" and hit["reference_tag"] in replies[0]
+    assert search["refs"][0]["reference_tag"] == hit["reference_tag"]
+    assert json.loads(Path(page["path"]).read_text())["content"] == "article"
+    tools["web_search"]._call_hosted_search.assert_awaited_once()
+
+
+@requires_monty
+async def test_child_web_index_respects_result_hooks(tmp_path):
+    async def filter_result(ctx):
+        if ctx.payload["tool_name"] == "web_extract":
+            return ResultTextDecision.replace("filtered")
+        return ResultTextDecision.keep()
+
+    storage = ToolResultStorage(tmp_path / "sessions")
+    result = await run(tmp_path, 'print(await tools.web_extract("https://example.com"))',
+                       tools=web_tools(), tool_result_storage=storage,
+                       specs=(HookSpec("filter", ("tool.after_execution",), "result_text", filter_result),))
+    assert result.success and result.content.strip() == "filtered"
+    for path in storage.root_dir.rglob("*.json"):
+        assert "article" not in path.read_text()
+
+
+@requires_monty
+async def test_child_web_storage_failure_preserves_tool_value(tmp_path, monkeypatch):
+    storage = ToolResultStorage(tmp_path / "sessions")
+    monkeypatch.setattr(storage, "save_full_result", lambda *args, **kwargs: None)
+    replies = []
+    result = await run(tmp_path, 'print(await tools.web_extract("https://example.com"))',
+                       tools=web_tools(), model_replies=replies, tool_result_storage=storage)
+    assert result.success and result.content.strip() == "article"
+    assert "not saved" in replies[0] and "web-index.json" not in replies[0]
+
+
+@requires_monty
+async def test_child_web_index_readback_in_new_script_via_session_permissions(tmp_path):
+    replies = []
+    tools = web_tools()
+    result = await run(tmp_path, """
+hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
+await tools.web_extract(hit["Url"])
+print("done")
+""", tools=tools, session_id="readback", model_replies=replies)
+    assert result.success and result.content.strip() == "done"
+    reply, = replies
+    assert "ref_web_" not in reply and "article" not in reply and "Summary" not in reply
+    # Use only the model's receipt, without granting workspace-wide or home access.
+    index = reply.splitlines()[-1].split(": ", 1)[1]
+    assert Path(index).is_absolute() and not Path(index).is_relative_to(tmp_path)
+    policy = PermissionEngine(CapabilityPolicy(session_workspace_root=str(tmp_path)), tmp_path)
+    reader = ReadTool(str(tmp_path), permission_engine=policy)
+    recovered = await run(tmp_path, f"""
+import json
+search, page = json.loads(await tools.read_file({index!r}))
+hit = json.loads(await tools.read_file(search["path"]))["Result"]["WebResults"][0]
+article = json.loads(await tools.read_file(page["path"]))["content"]
+print(hit["reference_tag"], search["refs"][0]["reference_tag"])
+print(hit["Snippet"], article)
+""", tools={"run_code": RunCodeTool(), "read_file": reader}, session_id="readback")
+    assert recovered.success, recovered.error
+    tag, indexed_tag, snippet, content = recovered.content.split()
+    assert tag.startswith("ref_web_") and tag == indexed_tag
+    assert (snippet, content) == ("Summary", "article")
+    assert recovered.raw_output["successful_child_calls"] == 3
+    tools["web_search"]._call_hosted_search.assert_awaited_once()
+    tools["web_extract"]._session.call_tool.assert_awaited_once()
+
+
+@requires_monty
+async def test_child_web_archives_overlap_and_keep_url_to_content_mapping(tmp_path, monkeypatch):
+    tools = web_tools()
+    storage = ToolResultStorage(tmp_path / "sessions")
+    save = storage.save_full_result
+    writers = threading.Barrier(2, timeout=5)
+
+    def concurrent_save(text, call_id, *, session_id, label):
+        if label == "web_extract":
+            writers.wait()  # Serial writes break the barrier and cannot produce two paths.
+        return save(text, call_id, session_id=session_id, label=label)
+
+    async def extract(url):
+        return ToolResult(success=True, content="body " + url)
+
+    monkeypatch.setattr(storage, "save_full_result", concurrent_save)
+    monkeypatch.setattr(tools["web_extract"], "execute", extract)
+    replies = []
+    result = await run(tmp_path, """
+import asyncio
+await asyncio.gather(*(tools.web_extract("https://example.com/" + i) for i in ["a", "b"]))
+""", tools=tools, max_parallel_tools=2, tool_result_storage=storage, model_replies=replies)
+    assert result.success and result.raw_output["successful_child_calls"] == 2
+    index, = storage.root_dir.rglob("*-web-index.json")
+    assert str(index) in replies[0] and "body " not in replies[0]
+    entries = json.loads(index.read_text())
+    assert len(entries) == len({row["path"] for row in entries}) == 2
+    assert len({row["child_call_id"] for row in entries}) == 2
+    assert {row["url"] for row in entries} == {"https://example.com/a", "https://example.com/b"}
+    for row in entries:
+        assert json.loads(Path(row["path"]).read_text()) == {"content": "body " + row["url"]}
+
+
+@requires_monty
+@pytest.mark.parametrize("failure", ["return_none", "raise", "index"])
+async def test_child_web_partial_write_failure_preserves_successful_results(tmp_path, monkeypatch, failure):
+    tools = web_tools()
+    storage = ToolResultStorage(tmp_path / "sessions")
+    save = storage.save_full_result
+
+    def fail_one(text, call_id, *, session_id, label):
+        if label == ("web-index" if failure == "index" else "web_extract"):
+            if failure == "return_none":
+                return None
+            raise OSError("simulated write failure")
+        return save(text, call_id, session_id=session_id, label=label)
+
+    monkeypatch.setattr(storage, "save_full_result", fail_one)
+    replies = []
+    result = await run(tmp_path, """
+hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
+print(await tools.web_extract(hit["Url"]))
+""", tools=tools, tool_result_storage=storage, model_replies=replies)
+    assert result.success and result.content.strip() == "article"
+    assert result.raw_output["successful_child_calls"] == 2
+    tools["web_search"]._call_hosted_search.assert_awaited_once()
+    tools["web_extract"]._session.call_tool.assert_awaited_once()
+    search_path, = storage.root_dir.rglob("*-web_search.json")
+    hit = json.loads(search_path.read_text())["Result"]["WebResults"][0]
+    assert hit["Snippet"] == "Summary"
+    assert "not saved" in replies[0]
+    if failure == "index":
+        assert "web-index.json" not in replies[0]
+        assert not list(storage.root_dir.rglob("*-web-index.json"))
+        page, = storage.root_dir.rglob("*-web_extract.json")
+        assert json.loads(page.read_text()) == {"content": "article"}
+    else:
+        index, = storage.root_dir.rglob("*-web-index.json")
+        assert str(index) in replies[0]
+        search, page = json.loads(index.read_text())
+        assert search["path"] == str(search_path)
+        assert search["refs"][0]["reference_tag"] == hit["reference_tag"]
+        assert page["url"] == hit["Url"] and "path" not in page
+
+
+@pytest.fixture
+def audit(monkeypatch):
+    """Record the actual engine boundaries, without replacing delivery or the hook bus."""
+    state = SimpleNamespace(order=[], logs=[], observed=[], traces=[], counts=[], finished=[], notices=[])
+    configure = DefaultToolEngine.configure_run
+    ledger = result_pipeline._record_context_resource_history
+
+    def log(**kwargs):
+        if kwargs["tool_name"] != "run_code":
+            state.order.append("log")
+            state.logs.append(kwargs)
+
+    def observe(name, result, error, call_id, arguments, executed):
+        if name != "run_code":
+            state.order.append("observe")
+            state.observed.append((call_id, result, arguments, executed))
+            return CorrectionNotice("test", "tool", name, verification_id=call_id)
+
+    def trace(event, *, tool_call_id, data, **kwargs):
+        if event == "tool.response" and data["tool_name"] != "run_code":
+            state.order.append("trace")
+            state.traces.append((tool_call_id, data))
+
+    def history(**kwargs):
+        state.order.append("ledger")
+        return ledger(**kwargs)
+
+    async def finished(ctx):
+        if ctx.payload["tool_name"] != "run_code":
+            state.order.append("finished")
+            state.finished.append(ctx.payload)
+
+    def install(engine, ctx, options):
+        def commit(message, event, step):
+            state.order.append("commit")
+            ctx.commit_result(message, event, step)
+
+        configure(engine, replace(ctx, logger=SimpleNamespace(log_tool_result=log),
+                                  commit_result=commit, correction_observer=observe), options)
+        record = engine._search.record_result
+
+        def count(outcome, batch):
+            if outcome.web_search_inspected:
+                state.counts.append((outcome.web_search_new_results, outcome.web_search_duplicate_results))
+            record(outcome, batch)
+
+        monkeypatch.setattr(engine._search, "record_result", count)
+
+    execute = DefaultToolEngine.execute_calls
+
+    async def collect(engine, *args, **kwargs):
+        async for item in execute(engine, *args, **kwargs):
+            if isinstance(item, ToolStepSummary):
+                state.notices.extend(item.correction_notices)
+            yield item
+
+    monkeypatch.setattr(DefaultToolEngine, "configure_run", install)
+    monkeypatch.setattr(DefaultToolEngine, "execute_calls", collect)
+    monkeypatch.setattr(result_pipeline, "emit_session_trace", trace)
+    monkeypatch.setattr(result_pipeline, "_record_context_resource_history", history)
+    state.hook = HookSpec("finish", ("tool.finished",), "observer", finished)
+    return state
+
+
+@requires_monty
+@pytest.mark.parametrize("nested", [False, True])
+async def test_shared_web_result_contract(tmp_path, audit, monkeypatch, nested):
+    dedupe = Mock(wraps=result_pipeline._dedupe_web_search_content)
+    bind = Mock(wraps=result_pipeline._bind_web_search_citations)
+    monkeypatch.setattr(result_pipeline, "_dedupe_web_search_content", dedupe)
+    monkeypatch.setattr(result_pipeline, "_bind_web_search_citations", bind)
+    events, replies = [], []
+    direct = None if nested else FunctionCall(name="web_search", arguments={"query": "example"})
+    result = await run(tmp_path, """
+hit = (await tools.web_search("example"))["Result"]["WebResults"][0]
+print(hit["reference_tag"])
+""", tools=web_tools(), direct=direct, emitted=events, model_replies=replies, specs=(audit.hook,))
+    assert result.success, result.error
+    assert len(replies) == 1 and dedupe.call_count == bind.call_count == 1
+    assert audit.counts == [(1, 0)]
+    (tid, trace), = audit.traces
+    (observed_id, _, _, executed), = audit.observed
+    finished, = audit.finished
+    log, = audit.logs
+    assert executed and tid == observed_id == finished["tool_call_id"]
+    assert [notice.verification_id for notice in audit.notices] == [tid]
+    tag = json.loads(finished["content"])["Result"]["WebResults"][0]["reference_tag"]
+    assert tag.startswith("ref_web_") and tag in replies[0]
+    public = [type(e) for e in events if isinstance(e, (ToolCallResult, WebSearchEvent))]
+    if nested:
+        assert public == [ToolCallResult]
+        assert tid != "parent" and log["parent_tool_call_id"] == trace["parent_tool_call_id"] == "parent"
+        assert trace["executed"] and trace["parallel"] and trace["duration_ms"] >= 0
+        assert not trace["user_visible"] and not finished["user_visible"]
+        assert audit.order == ["log", "observe", "trace", "finished", "commit", "ledger"]
+    else:
+        assert public == [ToolCallResult, WebSearchEvent]
+        search, = [e for e in events if isinstance(e, WebSearchEvent)]
+        assert tag == search.payload["refs"][0]["reference_tag"]
+        assert tid == "parent" and "parent_tool_call_id" not in log
+        assert audit.order == ["log", "commit", "observe", "ledger", "trace", "finished"]
+
+
+@requires_monty
+@pytest.mark.parametrize("suppress", [True, False])
+async def test_child_web_audit_uses_only_hook_approved_data(tmp_path, audit, suppress):
+    async def redact(ctx):
+        if ctx.payload["tool_name"] != "web_search":
+            return ResultTextDecision.keep()
+        if suppress:
+            return ResultTextDecision.suppress("withheld")
+        return ResultTextDecision.replace(json.dumps({"Result": {"WebResults": [
+            {"Url": "https://safe.test/", "Title": "clean"},
+        ]}}))
+
+    storage = ToolResultStorage(tmp_path / "sessions")
+    events, replies = [], []
+    await run(tmp_path, 'await tools.web_search("private-query")', tools=web_tools(),
+              tool_result_storage=storage, model_replies=replies, emitted=events,
+              specs=(audit.hook, HookSpec("redact", ("tool.after_execution",), "result_text", redact)))
+    assert len(audit.logs) == len(audit.observed) == len(audit.traces) == len(audit.finished) == 1
+    files = [p.read_text() for p in storage.root_dir.rglob("*.json")]
+    # The hook context retains the original request arguments. Its result fields
+    # and every downstream audit/storage record must use the approved projection.
+    finished, = audit.finished
+    exposed = str((audit.logs, audit.observed, audit.traces, finished["content"], finished["error"], files, replies,
+                   [e.payload for e in events if isinstance(e, WebSearchEvent)]))
+    assert all(secret not in exposed for secret in ("private-query", "example.com", "Summary"))
+    if suppress:
+        assert not files and "web-index" not in replies[0] and not audit.counts
+    else:
+        assert len(files) == 2 and all("safe.test" in text for text in files)
+        assert audit.counts == [(1, 0)]
+
+
+@requires_monty
+async def test_concurrent_child_hooks_do_not_lock_shared_search_commit(tmp_path, audit):
+    both = asyncio.Event()
+    entered = set()
+
+    async def overlap(ctx):
+        if ctx.payload["tool_name"] == "web_search":
+            entered.add(ctx.payload["tool_call_id"])
+            if len(entered) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), 2)
+        return ResultTextDecision.keep()
+
+    tools = web_tools()
+    result = await asyncio.wait_for(run(tmp_path, """
+import asyncio
+await asyncio.gather(tools.web_search("penguins"), tools.web_search("solar energy"))
+""", tools=tools, max_parallel_tools=2, tool_limits=ToolLimitsConfig(web_search={"concurrency": 2}),
+        specs=(audit.hook, HookSpec("wait", ("tool.after_execution",), "result_text", overlap))), 6)
+    assert result.success, result.error
+    assert len(entered) == 2 and sorted(audit.counts) == [(0, 1), (1, 0)]
+    assert len(audit.logs) == len(audit.finished) == len(audit.traces) == len(audit.observed) == 2
+    assert {tid for tid, _ in audit.traces} == {n.verification_id for n in audit.notices} == entered
+
+
+@requires_monty
+@pytest.mark.parametrize("ending", ["error", "timeout", "cancel"])
+async def test_only_confirmed_children_are_finalized(tmp_path, monkeypatch, audit, ending):
+    reader = ReadTool(str(tmp_path), False)
+    cancel = asyncio.Event()
+
+    async def read(args, *, context):
+        if args["path"] == "first":
+            return ToolResult(success=True, content="done")
+        if ending == "error":
+            return ToolResult(success=False, error_kind="business", error="page failed")
+        if ending == "cancel":
+            cancel.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(reader, "_invoke_validated", read)
+    result = await asyncio.wait_for(run(tmp_path, """
+await tools.read_file("first")
+await tools.read_file("second")
+""", tools={"run_code": RunCodeTool(), "read_file": reader}, specs=(audit.hook,),
+        timeout=1 if ending == "timeout" else 60, is_cancelled=cancel.is_set), 5)
+    assert not result.success
+    if ending == "cancel":
+        # A scheduler cancellation receipt is a real failure, distinct from an
+        # interrupted child with no result. Neither gets a post-cancel hook.
+        assert cancel.is_set() and len(audit.finished) == 1
+        assert "cancel" in result.error.lower()
+        expected = 2 if (result.raw_output or {}).get("calls", [{}])[-1].get("status") == "failed" else 1
+    elif ending == "timeout":
+        assert result.raw_output["calls"][-1]["status"] == "unconfirmed"
+        assert len(audit.finished) == 1
+        expected = 1
+    else:
+        assert result.raw_output["calls"][-1]["status"] == "failed"
+        assert len(audit.finished) == 2
+        expected = 2
+    assert len(audit.logs) == len(audit.observed) == len(audit.traces) == expected
+    assert len({tid for tid, _ in audit.traces}) == expected
+    assert [data["success"] for _, data in audit.traces] == ([True, False] if expected == 2 else [True])
+
+
+def test_tool_logger_adds_parent_only_to_child_results(monkeypatch):
+    from box_agent.logger import AgentLogger
+
+    logger = AgentLogger()
+    rows = []
+    monkeypatch.setattr(logger, "_write_log", lambda kind, text: rows.append(json.loads(text.split("\n\n", 1)[1])))
+    logger.log_tool_result("read_file", {}, True, "ok")
+    logger.log_tool_result("read_file", {}, True, "ok", parent_tool_call_id="parent")
+    direct, child = rows
+    assert "parent_tool_call_id" not in direct
+    assert child == {**direct, "parent_tool_call_id": "parent"}
+
+
+@requires_monty
+@pytest.mark.parametrize("child_first", [False, True])
+async def test_search_result_keys_shared_across_call_boundaries(tmp_path, audit, child_first):
+    tools = web_tools()
+    calls = [
+        ToolCall(id="direct", type="function", function=FunctionCall(
+            name="web_search", arguments={"query": "solar power"},
+        )),
+        ToolCall(id="parent", type="function", function=FunctionCall(
+            name="run_code", arguments={"description": "test", "code": 'await tools.web_search("penguins")'},
+        )),
+    ]
+    if child_first:
+        calls.reverse()
+
+    class Model:
+        async def generate_stream(self, messages, **kwargs):
+            if not any(m.role == "tool" for m in messages):
+                yield StreamEvent(type="finish", finish_reason="tool_use", tool_calls=calls)
+            else:
+                yield StreamEvent(type="text", delta="done")
+                yield StreamEvent(type="finish", finish_reason="stop")
+
+    messages = [Message(role="user", content="test")]
+    events = [event async for event in run_agent_loop(
+        llm=Model(), messages=messages, tools=tools, workspace_dir=str(tmp_path), max_steps=3,
+    )]
+    assert tools["web_search"]._call_hosted_search.await_count == 2
+    assert audit.counts == [(1, 0), (0, 1)]
+    assert [m.tool_call_id for m in messages if m.role == "tool"] == [c.id for c in calls]
+    assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == [c.id for c in calls]
+    assert [e.tool_call_id for e in events if isinstance(e, WebSearchEvent)] == ([] if child_first else ["direct"])

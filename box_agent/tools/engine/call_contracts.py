@@ -114,6 +114,7 @@ class ToolCallRecord:
     parent_tool_call_id: str | None = None
     child_result: ToolResult | None = None
     duplicate_query: bool = False
+    child_web_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)

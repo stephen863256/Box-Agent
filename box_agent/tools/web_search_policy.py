@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .web_search_runtime import (
-    _bind_web_search_citations, _dedupe_web_search_content,
     _normalize_web_search_query, _web_search_queries_are_near_duplicates,
 )
 
@@ -73,14 +72,6 @@ class WebSearchPolicy:
     def record_result(self, outcome: ToolResultPipelineOutcome, batch: SearchBatch) -> None:
         self._record_counts(batch, outcome.web_search_new_results, outcome.web_search_duplicate_results,
                             outcome.web_search_labels, outcome.web_search_inspected)
-
-    def nested_content(self, content: str, arguments: dict[str, Any], batch: SearchBatch) -> str:
-        """Apply normal search filtering to post-hook text without adding a model message."""
-        text, new, duplicates, labels, inspected = _dedupe_web_search_content(
-            content, self.seen_result_keys, arguments,
-        )
-        self._record_counts(batch, new, duplicates, labels, inspected)
-        return _bind_web_search_citations(text, text)[0]
 
     def _record_counts(self, batch: SearchBatch, new: int, duplicates: int,
                        labels: list[str] | tuple[str, ...], inspected: bool) -> None:

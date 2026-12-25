@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -68,7 +68,10 @@ from .call_contracts import (
 from .contracts import PreparedTools
 from .execution import PermissionChainCompleted, _policy_decision_payload, stream_tool_permission_chain
 from .preparation import prepare_tools
-from .results import ToolResultPipelineInput, process_tool_result
+from .results import (
+    ToolResultPipelineInput, ToolResultPipelineOutcome, finish_tool_result,
+    prepare_tool_result, process_tool_result, save_child_web_result,
+)
 from .scheduler import (
     ToolEngine, ToolEngineActivity, ToolEngineProgress, ToolInvocationRequest,
     ToolInvocationCompleted, ToolBatchCompleted,
@@ -455,7 +458,8 @@ class DefaultToolEngine:
         )
 
     def _request(self, call: ToolCallRecord, prepared: PreparedTools,
-                 control: ToolStepControl | None = None, search: SearchBatch | None = None) -> ToolInvocationRequest:
+                 control: ToolStepControl | None = None, search: SearchBatch | None = None,
+                 summary: ToolStepSummary | None = None) -> ToolInvocationRequest:
         error = call.rejection if not call.allowed else (prepared.validate_routed_call(call.name) if call.routed else prepared.validate_call(call.name))
         if call.allowed and call.target is None:
             error = f"Unknown tool: {call.name}"
@@ -473,10 +477,12 @@ class DefaultToolEngine:
             if type(call.target) is RunCodeTool and search is not None:
                 from .nested import ChildToolScope
 
+                assert summary is not None
                 invocation = replace(invocation, invoke_child_tool=ChildToolScope(
-                    call.call_id, prepared, partial(self._invoke_child_tool, control, search),
+                    call.call_id, prepared, partial(self._invoke_child_tool, control, search, summary),
                     asyncio.Semaphore(max(1, self._options.max_parallel_tools)),
                     asyncio.Semaphore(self._options.web_search_concurrency),
+                    web_results=call.child_web_results,
                 ))
 
         def check_admission() -> str | None:
@@ -506,7 +512,7 @@ class DefaultToolEngine:
         )
 
     async def _invoke_child_tool(
-        self, control: ToolStepControl, search: SearchBatch,
+        self, control: ToolStepControl, search: SearchBatch, parent_step: ToolStepSummary,
         scope: ChildToolScope, name: str, arguments: dict[str, Any],
     ) -> ToolResult:
         """Run one tool against the parent's snapshot without opening a model step."""
@@ -514,7 +520,9 @@ class DefaultToolEngine:
             return ToolResult(success=False, error="Child invocation cancelled")
         prepared = scope.prepared
         call = scope.prepare(name, arguments)
-        summary = ToolStepSummary()
+        # Only corrections belong to the parent step. Visibility, progress and
+        # turn-ending decisions stay local to each child.
+        summary = ToolStepSummary(correction_notices=parent_step.correction_notices)
         start = self._start_call(call, prepared, control, summary, search)
         async with scope.schedule(call, start):
             result = ToolResult(success=False, error="Child invocation interrupted")
@@ -524,13 +532,13 @@ class DefaultToolEngine:
                     async for record in records:
                         if isinstance(record, ToolInvocationCompleted):
                             result = record.result
-                # Approval retries must see the same budget and target checks as the first attempt.
-                async with scope.state:
-                    async for _ in self._finish_call(
-                        call, result, prepared, control, summary, search, set(), child_scope=scope,
-                        child_request=request,
-                    ):
-                        pass
+                # Keep retries in the original budget and scheduling scope. Only the
+                # parent emits public progress, including during a child retry.
+                async for _ in self._finish_call(
+                    call, result, prepared, control, summary, search, set(), child_scope=scope,
+                    child_request=request,
+                ):
+                    pass
         assert call.child_result is not None
         return call.child_result
 
@@ -555,6 +563,7 @@ class DefaultToolEngine:
                 result_error=result.error if not result.success else None,
                 raw_output=_trace_safe_tool_raw_output(result.raw_output),
                 tool_id=call.tool_id, server_name=call.server_name,
+                **({"parent_tool_call_id": call.parent_tool_call_id} if call.parent_tool_call_id is not None else {}),
             )
 
     def _observe_script_result(
@@ -635,6 +644,8 @@ class DefaultToolEngine:
                 call.policy_decision = _policy_decision_payload(
                     tool_name=call.name, permission_request=result.permission_request, decision="requested",
                 )
+        # Shared budget and search updates are synchronous on the event loop.
+        # Never hold the admission lock across result hooks or storage.
         # Keep the actual execution outcome apart from adaptations and Hook
         # display changes. Large result payloads are referenced, not recopied.
         call.execution_result = result
@@ -744,48 +755,29 @@ class DefaultToolEngine:
             text_resolution = ResultTextResolution(cancelled_text, suppressed=True, modified=True)
         if text_resolution is not None:
             content, error = text_resolution.text.content, text_resolution.text.error
-        async def notify_finished(visible_content: str, visible_error: str | None) -> None:
-            if context.hook_dispatch is not None and not context.is_cancelled():
-                await context.hook_dispatch.observe(self._hook_context(
-                    call, control.step, "tool.finished", executed=call.executed,
-                    success=call.child_result.success if call.child_result is not None else result.success,
-                    user_visible=call.user_visible and call.parent_tool_call_id is None,
-                    content=visible_content, error=visible_error,
-                    suppressed=bool(text_resolution and text_resolution.suppressed),
-                    hook_source=text_resolution.source if text_resolution else None,
-                    hook_rejection=call.hook_rejection,
-                ))
 
-        hook_text_modified = bool(text_resolution and text_resolution.modified)
-        if call.parent_tool_call_id is not None:
-            from .nested import child_reply
-
-            call.child_result = child_reply(
-                call, result, content, error,
-                text_modified=hook_text_modified or bool(text_resolution and text_resolution.suppressed),
-            )
-            if call.name == "web_search" and call.child_result.success:
-                call.child_result.content = self._search.nested_content(content, call.arguments, search)
-            await notify_finished(call.child_result.content, call.child_result.error)
-            emit_session_trace("tool.response", turn_id=context.turn_id, step=control.step,
-                               tool_call_id=call.call_id, data={
-                                   "tool_name": call.name, "parent_tool_call_id": call.parent_tool_call_id,
-                                   "success": call.child_result.success, "executed": call.executed,
-                               })
-            return
-        outcome = await run_session_write(context.session_log, process_tool_result, ToolResultPipelineInput(
+        suppressed = bool(text_resolution and text_resolution.suppressed)
+        pipeline = ToolResultPipelineInput(
             messages=context.messages, tool_call_id=call.call_id, tool_name=call.name,
             arguments=call.arguments, result=result, visible_content=content, visible_error=error,
             result_storage=context.result_storage, tool=call.target, session_id=context.session_id,
             resource_ledger=context.resource_ledger, web_search_seen_result_keys=self._search.seen_result_keys,
-            framework_error_counts=self._framework_errors, user_visible=call.user_visible,
+            framework_error_counts=self._framework_errors,
+            user_visible=call.user_visible and child_scope is None,
+            parent_tool_call_id=call.parent_tool_call_id,
             emit_legacy_permission_request=not context.permission_negotiator,
             policy_decision=call.policy_decision, tool_id=call.tool_id, server_name=call.server_name,
             turn_id=context.turn_id, step=control.step, started_at=call.started_at,
             parallel=call.parallel, commit_result=context.commit_result,
-            hook_text_modified=hook_text_modified,
+            hook_text_modified=bool(text_resolution and text_resolution.modified) or suppressed,
+            child_web_results=call.child_web_results,
             correction_observer=context.correction_observer, executed=call.executed,
-        ))
+        )
+        if child_scope is None:
+            outcome = await run_session_write(context.session_log, process_tool_result, pipeline)
+        else:
+            outcome = await self._deliver_child(call, child_scope, pipeline, suppressed)
+
         if outcome.correction_notice is not None:
             summary.correction_notices.append(outcome.correction_notice)
         if (call.name == "tool_search" and call.requested_name == "tool_search"
@@ -798,15 +790,72 @@ class DefaultToolEngine:
                 with result_hook_scope():
                     await context.hook_dispatch.observe(self._hook_context(
                         call, control.step, "tool.finished", executed=call.executed,
-                        success=result.success, user_visible=call.user_visible,
+                        success=call.child_result.success if call.child_result is not None else result.success,
+                        user_visible=pipeline.user_visible,
                         content=outcome.visible_content, error=outcome.visible_error,
-                        suppressed=bool(text_resolution and text_resolution.suppressed),
+                        suppressed=suppressed,
                         hook_source=text_resolution.source if text_resolution else None,
                         hook_rejection=call.hook_rejection,
                     ))
             except asyncio.CancelledError:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise
+        if child_scope is None:
+            for event in self._public_events(call, result, content, outcome, emitted_paths):
+                yield event
+
+    async def _deliver_child(
+        self, call: ToolCallRecord, scope: ChildToolScope, data: ToolResultPipelineInput, suppressed: bool,
+    ) -> ToolResultPipelineOutcome:
+        from .nested import child_reply
+
+        # Dedupe and bind without suspending between reading and updating seen keys.
+        prepared = prepare_tool_result(data)
+        reply = child_reply(call, data.result, data.visible_content, data.visible_error,
+                            text_modified=prepared.modified)
+        call.child_result = reply
+        if reply.success and call.name == "web_search":
+            reply.content = prepared.content
+
+        # No raw payloads, persistence text or unfiltered arguments cross this boundary.
+        modified = prepared.modified or (
+            call.execution_result is not None and data.visible_content != call.execution_result.content
+        )
+        arguments = {} if modified else call.arguments
+        if (call.name in {"web_search", "web_extract"} and call.executed
+                and reply.success and reply.content and not suppressed):
+            source = {"tool": call.name, "child_call_id": call.call_id}
+            key = "query" if call.name == "web_search" else "url"
+            value = arguments.get(key) or arguments.get(key.capitalize())
+            if isinstance(value, str):
+                source[key] = value
+            entry = await run_session_io(
+                save_child_web_result, data.result_storage, data.session_id, source, reply.content,
+                web_search_payload=prepared.web_search_payload,
+            )
+            scope.web_results.append(entry)
+
+        filtered = ToolResult(success=reply.success, content=reply.content, error=reply.error)
+        audit = replace(data, result=filtered, arguments=arguments, policy_decision=None)
+
+        def finalize() -> ToolResultPipelineOutcome:
+            if self._context.logger:
+                try:
+                    self._log_result(replace(call, arguments=arguments), filtered)
+                except Exception:
+                    _log.warning("Child tool result logging failed for %s", call.call_id)
+            return finish_tool_result(audit, prepared)
+
+        # The session logger and correction observer are stateful. Serialize
+        # only those writers, never tool execution, result hooks or archives.
+        async with scope.audit:
+            return await run_session_io(finalize)
+
+    def _public_events(
+        self, call: ToolCallRecord, result: ToolResult, content: str,
+        outcome: ToolResultPipelineOutcome, emitted_paths: set,
+    ) -> Iterator[AgentEvent]:
+        context = self._context
         artifacts = []
         after = None
         temporary = (result.raw_output or {}).get("temporary") is True
@@ -968,7 +1017,7 @@ class DefaultToolEngine:
                         and call.user_visible and context.workspace_dir):
                     call.before_files = _snapshot_workspace_signatures(context.workspace_dir)
                 result = ToolResult(success=False, error="Tool execution interrupted — no result returned.")
-                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared, control, search))) as records:
+                async with aclosing(self._scheduler.invoke_serial(self._request(call, prepared, control, search, summary))) as records:
                     async for record in records:
                         if isinstance(record, ToolInvocationCompleted):
                             result = record.result
