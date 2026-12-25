@@ -154,6 +154,10 @@ def describe_run_code(prepared: PreparedTools) -> PreparedTools:
         lines.append(r'For long text use content="\n".join(lines).')
     if "edit_file" in names:
         lines.append("Read before editing. Match old_str exactly, including whitespace.")
+    if any(SHORTCUTS[name].state_write for name in names):
+        lines.append("State updates run serially. Do not replay completed updates.")
+    if "memory_write" in names:
+        lines.append(views["memory_write"].description)
     if "bash" in names:
         lines.append(
             "Bash runs serially. Check stdout, stderr and exit_code (including nonzero exits). "

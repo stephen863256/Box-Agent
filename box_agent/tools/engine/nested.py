@@ -23,16 +23,16 @@ from ..file.validate_table_tool import ValidateTableTool
 from ..file_tools import AppendTool, EditTool, SearchFilesTool, WriteTool
 from ..image_inspection_tool import ImageInspectionTool
 from ..jupyter_tool import SandboxStatusTool
-from ..local_tool_exposure import WORKSPACE_MUTATING_TOOLS
 from ..mcp_bootstrap import is_default_hosted_search_url
 from ..mcp_loader import MCPTool, _public_mcp_tool_name
 from ..memory_tool import (
     ExternalMemoryReadTool, ExternalMemorySearchTool, MemoryListCorrectionsTool,
-    MemoryReadTool, MemorySearchTool,
+    MemoryReadTool, MemorySearchTool, MemoryWriteTool, MemsenseMemoryMutationTool,
 )
+from ..obsidian_tool import ObsidianCreateNoteTool, ObsidianDailyNoteTool, ObsidianUpdateNoteTool
 from ..ripgrep_tool import GlobTool, GrepTool
 from ..skill_catalog_tool import ListSkillsTool
-from ..todo_tool import TodoReadTool
+from ..todo_tool import TodoReadTool, TodoWriteTool
 from ..video_tool import ReadVideoTool
 from .call_contracts import ToolCallRecord
 from .contracts import PreparedTools
@@ -59,46 +59,45 @@ class Shortcut(NamedTuple):
     first: str | None
     targets: tuple[type[Tool], ...]
     result: str = "text"
+    parallel: bool = False
+    state_write: bool = False
 
 
 # The guest API, help text and host admission all use the same definitions.
 SHORTCUTS = {
-    "read_file": Shortcut("path", (ReadTool,)),
+    "read_file": Shortcut("path", (ReadTool,), parallel=True),
     "write_file": Shortcut("path", (WriteTool,)),
     "edit_file": Shortcut("path", (EditTool,)),
     "append_file": Shortcut("path", (AppendTool,)),
     "apply_patch": Shortcut("patch", (ApplyPatchTool,)),
-    "query_jsonl": Shortcut("path", (JsonlQueryTool,), "json"),
-    "glob": Shortcut("pattern", (GlobTool,), "paths"),
-    "grep": Shortcut("pattern", (GrepTool,)),
-    "search_files": Shortcut("pattern", (SearchFilesTool,)),
-    "read_email": Shortcut("path", (ReadEmailTool,), "json"),
-    "validate_table": Shortcut("path", (ValidateTableTool,), "json"),
-    "web_search": Shortcut("query", (MCPTool,), "search"),
-    "web_extract": Shortcut("url", (MCPTool, WebExtractTool)),
+    "query_jsonl": Shortcut("path", (JsonlQueryTool,), "json", parallel=True),
+    "glob": Shortcut("pattern", (GlobTool,), "paths", parallel=True),
+    "grep": Shortcut("pattern", (GrepTool,), parallel=True),
+    "search_files": Shortcut("pattern", (SearchFilesTool,), parallel=True),
+    "read_email": Shortcut("path", (ReadEmailTool,), "json", parallel=True),
+    "validate_table": Shortcut("path", (ValidateTableTool,), "json", parallel=True),
+    "web_search": Shortcut("query", (MCPTool,), "search", parallel=True),
+    "web_extract": Shortcut("url", (MCPTool, WebExtractTool), parallel=True),
     "inspect_images": Shortcut("image_paths", (ImageInspectionTool,)),
     "read_video": Shortcut("path", (ReadVideoTool,), "json"),
-    "list_skills": Shortcut("query", (ListSkillsTool,), "json"),
-    "todo_read": Shortcut("todo_id", (TodoReadTool,)),
-    "goal_read": Shortcut(None, ()),  # The owning Agent loads tools during startup.
-    "sandbox_status": Shortcut(None, (SandboxStatusTool,)),
+    "list_skills": Shortcut("query", (ListSkillsTool,), "json", parallel=True),
+    "todo_write": Shortcut("action", (TodoWriteTool,), state_write=True),
+    "memory_write": Shortcut("content", (MemoryWriteTool, MemsenseMemoryMutationTool), state_write=True),
+    "obsidian_create_note": Shortcut("title", (ObsidianCreateNoteTool,), state_write=True),
+    "obsidian_update_note": Shortcut("path", (ObsidianUpdateNoteTool,), state_write=True),
+    "obsidian_daily_note": Shortcut("action", (ObsidianDailyNoteTool,), state_write=True),
+    "todo_read": Shortcut("todo_id", (TodoReadTool,), parallel=True),
+    "goal_read": Shortcut(None, (), parallel=True),  # The owning Agent loads tools during startup.
+    "sandbox_status": Shortcut(None, (SandboxStatusTool,), parallel=True),
     "bash": Shortcut("command", (BashTool,), "bash"),
     "bash_output": Shortcut("bash_id", (BashOutputTool,)),
     "bash_kill": Shortcut("bash_id", (BashKillTool,)),
-    "memory_read": Shortcut("path", (MemoryReadTool, ExternalMemoryReadTool)),
-    "memory_search": Shortcut("query", (MemorySearchTool, ExternalMemorySearchTool, DesktopMemoryTool)),
-    "memory_list_corrections": Shortcut("status", (MemoryListCorrectionsTool,)),
-    "memory_managed_read": Shortcut("entry_ref", (DesktopMemoryTool,), "json"),
-    "memory_experience_search": Shortcut("query", (DesktopMemoryTool,), "json"),
+    "memory_read": Shortcut("path", (MemoryReadTool, ExternalMemoryReadTool), parallel=True),
+    "memory_search": Shortcut("query", (MemorySearchTool, ExternalMemorySearchTool, DesktopMemoryTool), parallel=True),
+    "memory_list_corrections": Shortcut("status", (MemoryListCorrectionsTool,), parallel=True),
+    "memory_managed_read": Shortcut("entry_ref", (DesktopMemoryTool,), "json", parallel=True),
+    "memory_experience_search": Shortcut("query", (DesktopMemoryTool,), "json", parallel=True),
 }
-
-_PARALLEL_READS = frozenset({
-    "read_file", "search_files", "glob", "grep", "query_jsonl", "read_email",
-    "validate_table", "list_skills", "todo_read", "goal_read",
-    "sandbox_status", "memory_read", "memory_search", "memory_list_corrections",
-    "memory_managed_read", "memory_experience_search", "web_search", "web_extract",
-})
-
 
 def trusted_target(call: ToolCallRecord) -> bool:
     name, target = call.name, call.target
@@ -238,8 +237,8 @@ class ChildToolScope:
                 "CHILD_TOOL_UNAVAILABLE", error or f"{actual} is not available to run_code",
             )
         # Only classify shortcuts after the target and hosted namespace checks.
-        exclusive = actual in WORKSPACE_MUTATING_TOOLS or actual in {"bash_output", "bash_kill"}
-        call.parallel = not exclusive and (actual in _PARALLEL_READS or getattr(target, "parallel_safe", False))
+        spec = SHORTCUTS.get(actual)
+        call.parallel = spec.parallel if spec else getattr(target, "parallel_safe", False)
         args = call.arguments
         if name == "read_file" and actual == "read_file":
             _program_read_window.set((call.call_id, 256 * 1024))
@@ -357,6 +356,17 @@ def child_reply(
             success=False,
             error=f"{call.name} completed but run_code cannot return attachments. Do not replay it.",
         )
+    spec = SHORTCUTS.get(call.name)
+    if spec and spec.state_write:
+        raw = result.raw_output or {}
+        written = call.executed
+        if call.name == "obsidian_daily_note":
+            written = raw.get("operation") in {"daily:append", "daily:prepend"}
+        elif type(call.target) is MemsenseMemoryMutationTool:
+            written = raw.get("operation") == "write" and raw.get("exists") is True
+        path = raw.get("path") if unchanged and written else None
+        return ChildReply(success=True, content=content, result_kind="text", write_completed=written,
+                          write_paths=[path] if isinstance(path, str) else [])
     if not unchanged:
         return ChildReply(success=True, content=content, result_kind="text")
     if call.name == "glob" and call.requested_name == "glob":

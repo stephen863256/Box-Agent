@@ -2603,3 +2603,72 @@ async def test_bash_printing_input_reference_is_not_a_completed_write(tmp_path, 
 """, tools=write_tools, artifact_detection_enabled=True)
     assert not result.success and result.raw_output["successful_child_calls"] == 1
     assert "Completed writes" not in result.error
+
+
+@requires_monty
+async def test_state_shortcuts_use_registered_stores_without_enabling_control_tools(tmp_path):
+    from box_agent.tools.memory_tool import MemoryWriteTool
+    from box_agent.tools.todo_tool import TodoWriteTool
+
+    store, memory = TodoStore(), Mock()
+    memory.read_context.return_value = "saved"
+    tools = {t.name: t for t in (RunCodeTool(), TodoWriteTool(store), TodoReadTool(store), MemoryWriteTool(memory))}
+    result = await run(tmp_path, """
+await tools.todo_write("create", todos=[{"task": "check", "status": "pending"}])
+await tools.memory_write("note", category="context", topic="project")
+print(await tools.todo_read())
+await tools.goal_write("no")
+""", tools=tools)
+    assert not result.success and "CHILD_TOOL_UNAVAILABLE" in result.error
+    assert "Completed writes before failure: 1 todo_write, 2 memory_write" in result.error
+    assert store.list()[0]["task"] == "check"
+    memory.append_context.assert_called_once_with("note", topic="project")
+    assert not {"execute_code", "goal_write", "tool_search", "get_skill", "sub_agent",
+                "request_user_input", "run_code"}.intersection(SHORTCUTS)
+
+
+@requires_monty
+async def test_memsense_shortcut_keeps_backend_path_and_unconfirmed_status(tmp_path):
+    from box_agent.tools.memory_tool import MemsenseMemoryMutationTool
+
+    backend = SimpleNamespace(core_tool_paths=["user.md", "memory.md"], log_failure=Mock(),
+                              write_core_memory=AsyncMock(side_effect=[
+                                  {"path": "memory.md", "operation": "write", "exists": True}, OSError(),
+                              ]))
+    tools = {"run_code": RunCodeTool(), "memory_write": MemsenseMemoryMutationTool(backend, "write")}
+    result = await run(tmp_path, """
+await tools.memory_write("one", path="memory.md")
+await tools.memory_write("two", path="memory.md")
+1/0
+""", tools=tools)
+    assert not result.success and "1 memory_write 'memory.md'" in result.error
+    assert not result.raw_output["calls"][1].get("write_completed")
+    backend.write_core_memory.assert_awaited_with("memory.md", content="two")
+
+
+@requires_monty
+async def test_obsidian_shortcuts_are_exclusive_and_daily_read_is_not_a_write(tmp_path):
+    from box_agent.tools.obsidian_tool import ObsidianCreateNoteTool, ObsidianDailyNoteTool, ObsidianUpdateNoteTool
+
+    seen = []
+    async def invoke(args):
+        seen.append(args[0])
+        await asyncio.sleep(.01)
+        seen.append("end")
+        return ToolResult(success=True, content="ok")
+
+    client = SimpleNamespace(run=invoke)
+    tools = {t.name: t for t in (RunCodeTool(), ObsidianCreateNoteTool(client=client),
+                                 ObsidianUpdateNoteTool(client=client), ObsidianDailyNoteTool(client=client))}
+    result = await run(tmp_path, """
+import asyncio
+await asyncio.gather(
+    tools.obsidian_create_note("log", content="v1", open_after=False),
+    tools.obsidian_update_note("log.md", content="v2", open_after=False),
+    tools.obsidian_daily_note("read"),
+    tools.obsidian_daily_note("append", content="done", open_after=False),
+)
+""", tools=tools)
+    assert result.success, result.error
+    assert seen == ["create", "end", "append", "end", "daily:read", "end", "daily:append", "end"]
+    assert [c.get("write_completed", False) for c in result.raw_output["calls"]] == [True, True, False, True]
