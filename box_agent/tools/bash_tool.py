@@ -1337,10 +1337,10 @@ class BashTool(Tool):
         """
         stderr = asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE
         if self.is_windows:
-            # Win-only: detach stdin so the child shell does not inherit the
-            # ACP stdin pipe (parent box-agent-acp has stdio piped to Electron).
-            # Without this, MSYS bash.exe / powershell.exe may keep the handle
-            # alive even after the command finishes, leading to hangs.
+            # Detach stdin so the child shell does not inherit the parent's
+            # stdin pipe (e.g. box-agent-acp piped to Electron). On Windows,
+            # MSYS bash.exe / powershell.exe may also keep the handle alive
+            # after the command finishes, leading to hangs.
             if self._bundled_win_bash is not None:
                 # Copy env so we can prepend PortableGit search dirs without
                 # mutating the cached ``_subprocess_env``. Fall back to the
@@ -1395,12 +1395,16 @@ class BashTool(Tool):
             if Path(self._login_shell).name.lower() in _PIPEFAIL_SHELLS:
                 command = f"set -o pipefail\n{command}"
             args.extend(["-c", command])
+            # Detach stdin so the shell and its children (e.g. node/npm) never
+            # inherit or consume bytes from a piped parent stdin (such as
+            # box-agent-acp stdio RPC or eval workers).
             # start_new_session=True puts the shell in its own session/process
             # group so a timeout can kill the *whole* tree (shell + any children
             # it spawned, e.g. ``python server.py``) via killpg, not just the
             # shell — otherwise grandchildren are orphaned and keep running.
             return await asyncio.create_subprocess_exec(
                 *args,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
                 cwd=self.workspace_dir,
