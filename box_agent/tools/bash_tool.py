@@ -2125,6 +2125,8 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
                 # Return immediately with bash_id
                 return BashOutputResult(
                     success=True,
+                    program_data={"bash_id": bash_id, "status": bg_shell.status, "lifetime": lifetime,
+                                  "stdout": "", "stderr": "", "exit_code": None},
                     stdout=f"Background command started with ID: {bash_id}",
                     stderr="",
                     status=bg_shell.status,
@@ -2249,6 +2251,7 @@ Use && for dependent steps. grep/rg exit 1 means no matches; diff exit 1 means d
 
                     return BashOutputResult(
                         success=is_success,
+                        program_data={"stdout": stdout_text, "stderr": stderr_text, "exit_code": process.returncode},
                         error=error_msg,
                         model_context=model_context,
                         stdout=stdout_text,

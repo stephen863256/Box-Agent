@@ -10,6 +10,7 @@ from typing import Any, NamedTuple
 from uuid import uuid4
 
 from ...desktop_memory.tools import DesktopMemoryTool
+from ...events import ArtifactEvent
 from ...mcp_servers.web_extract import WebExtractTool
 from ...schema import FunctionCall, ToolCall
 from ..base import Tool, ToolInvocationRejected, ToolResult
@@ -130,6 +131,8 @@ class ChildToolScope:
     slots: asyncio.Semaphore
     search_slots: asyncio.Semaphore
     web_results: list[dict[str, Any]]
+    artifacts: dict[str, ArtifactEvent] = field(default_factory=dict)
+    file_changes: list[dict[str, Any]] = field(default_factory=list)
     audit: asyncio.Lock = field(default_factory=asyncio.Lock)
     _approval: asyncio.Lock = field(default_factory=asyncio.Lock)
     _admission: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -226,6 +229,7 @@ class ChildReply(ToolResult):
     """Host-selected conversion of the final, filtered text for the guest."""
 
     result_kind: str
+    write_completed: bool = False
     page: dict[str, Any] | None = None
 
 
@@ -244,6 +248,10 @@ def _ordinary_failure(call: ToolCallRecord, result: ToolResult) -> bool:
     """Classify a failed execution only after the host has admitted the call."""
     if result.error_kind == "business":
         return True
+    if call.name == "bash":
+        # Pre-launch denials can have no permission_request. Actual process
+        # exits have a separate structured channel in child_reply.
+        return False
     if call.name == "web_extract":
         # URL policy rejections share the MCP error channel. Only tagged page
         # failures from the managed extractor are recoverable.
@@ -302,6 +310,11 @@ def child_reply(
             if call.duplicate_query and call.name == "web_search" and original.error_kind == "business":
                 return ChildReply(success=False, error_kind="business", result_kind="text",
                                   error=f"DUPLICATE_QUERY: {detail}")
+            # Only a completed process supplies program_data. A launch failure or
+            # policy rejection can also carry a synthetic exit code.
+            if call.executed and call.allowed and call.name == "bash" and original.program_data is not None:
+                return ChildReply(success=False, error=detail, result_kind="bash",
+                                  program_data=original.program_data)
             if call.executed and call.allowed and _ordinary_failure(call, original):
                 missing = call.name == "read_file" and type(original) is MissingFileResult
                 if call.name == "web_extract":
@@ -334,5 +347,6 @@ def child_reply(
         kind = "mcp" if call.name not in SHORTCUTS else "text"
     else:
         kind = SHORTCUTS[call.name].result
-    data = result.program_data if call.requested_name != "call_tool" and call.name != "web_search" else None
+    use_data = call.name == "bash" or (call.requested_name != "call_tool" and call.name != "web_search")
+    data = result.program_data if use_data else None
     return ChildReply(success=True, content=content, result_kind=kind, program_data=data)

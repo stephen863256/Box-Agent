@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ...context_resources import ContextResourceLedger
     from ...run_control import RunControl
     from ...correction import CorrectionNotice
-    from ...events import ToolCallResult
+    from ...events import ArtifactEvent, ToolCallResult
     from ...kernel.ports import HookBusPort, HookDispatchPort
     from ...kernel.hook_types import HookContext
     from ...logger import AgentLogger
@@ -115,6 +115,7 @@ class ToolCallRecord:
     child_result: ToolResult | None = None
     duplicate_query: bool = False
     child_web_results: list[dict[str, Any]] = field(default_factory=list)
+    child_artifacts: dict[str, ArtifactEvent] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

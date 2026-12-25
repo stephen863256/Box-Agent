@@ -195,6 +195,7 @@ def _host_error(name: str, args: tuple[Any, ...]) -> str:
 @dataclass
 class _ChildProgress:
     calls: list[dict[str, Any]] = field(default_factory=list)
+    file_changes: list[dict[str, Any]] = field(default_factory=list)
     head: bytearray = field(default_factory=bytearray)
     tail: bytearray = field(default_factory=bytearray)
     output_bytes: int = 0
@@ -234,6 +235,8 @@ class _ChildProgress:
             "successful_child_calls": sum(c["status"] == "ok" for c in self.calls),
             "calls": self.calls,
         }
+        if self.file_changes:
+            receipt.update(file_changes_version=2, file_changes=self.file_changes)
         if self.calls_before_truncation is not None:
             receipt.update(output_truncated=True, output_bytes=self.output_bytes,
                            child_calls_before_truncation=self.calls_before_truncation)
@@ -245,7 +248,16 @@ class _ChildProgress:
         if self.calls:
             status += " No rollback. Do not replay completed actions or retry denied calls.\n"
             status += ", ".join(f"{i} {c['name']} {c['status']}" for i, c in enumerate(self.calls, 1))
+        writes = [
+            f"{i} {call['name']}" for i, call in enumerate(self.calls, 1)
+            if call.get("write_completed")
+        ]
         error = f"{message}\n{status}"
+        jobs = [c["bash_id"] for c in self.calls if "bash_id" in c]
+        if jobs:
+            error = f"Background Bash started (bash_id): {', '.join(jobs)}.\n{error}"
+        if writes:
+            error = f"Completed writes before failure: {', '.join(writes)}.\n{error}"
         # Failed tool messages use the post-hook error channel. Never put guest output
         # in raw_output, which bypasses result-text filtering.
         pending = any(c["status"] == "unconfirmed" for c in self.calls)
@@ -358,6 +370,9 @@ async def _dispatch_child(
         result = exc.to_result()
     if not result.success:
         record["status"] = "failed"
+        if isinstance(result, ChildReply) and result.result_kind == "bash":
+            # Preserve the native failed receipt even when the script handles the exit code.
+            return {"return_value": result.program_data}
         if isinstance(result, ChildReply) and result.error_kind == "business":
             missing = result.result_kind == "missing_file"
             if missing:
@@ -369,6 +384,11 @@ async def _dispatch_child(
             message += " Changing arguments cannot enable this tool. Use an available alternative."
         raise _ChildStopped(message, result.permission_request)
     record["status"] = "ok"
+    if isinstance(result, ChildReply) and result.write_completed:
+        record["write_completed"] = True
+    if isinstance(result, ChildReply) and result.result_kind == "bash" and result.program_data:
+        if bash_id := result.program_data.get("bash_id"):
+            record["bash_id"] = bash_id
     if isinstance(result, ChildReply) and result.page:
         if result.page.get("has_more") or result.page.get("truncated"):
             record["truncated"] = True
@@ -431,6 +451,7 @@ class RunCodeTool(EventEmittingTool):
             async with asyncio.timeout(timeout) as timer:
                 if context and isinstance(context.invoke_child_tool, ChildToolScope):
                     context.invoke_child_tool.script_timeout = timer
+                    progress.file_changes = context.invoke_child_tool.file_changes
                 return await self._run(binary, _strip_code_fence(arguments["code"]), timeout, context, progress)
         except asyncio.TimeoutError:
             return progress.failure("run_code timed out", keep_output=True)

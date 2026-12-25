@@ -14,7 +14,7 @@ import pytest
 
 from box_agent.config import Config, ToolLimitsConfig
 from box_agent.correction import CorrectionNotice
-from box_agent.events import PermissionRequestEvent, ToolCallResult, WebSearchEvent
+from box_agent.events import ArtifactEvent, PermissionRequestEvent, ToolCallResult, WebSearchEvent
 from box_agent.kernel.hook_types import BeforeToolDecision, ResultTextDecision
 from box_agent.plugins.descriptors import PluginDescriptor
 from box_agent.plugins.hooks import HookProviderPort, HookSpec
@@ -23,14 +23,15 @@ from box_agent.schema import FunctionCall, Message, StreamEvent, ToolCall
 from box_agent.tool_result_storage import ToolResultStorage
 from box_agent.tools import run_code
 from box_agent.tools.base import ToolInvocationContext, ToolResult
+from box_agent.tools.bash_tool import BashTool
 from box_agent.tools.engine import results as result_pipeline
 from box_agent.tools.engine.call_contracts import ToolStepSummary
 from box_agent.tools.engine.engine import DefaultToolEngine
-from box_agent.tools.engine.nested import SHORTCUTS
+from box_agent.tools.engine.nested import SHORTCUTS, Shortcut
 from box_agent.tools.file import JsonlQueryTool, ReadTool
 from box_agent.tools.file.email_tool import ReadEmailTool
 from box_agent.tools.file.validate_table_tool import ValidateTableTool
-from box_agent.tools.file_tools import AppendTool, SearchFilesTool
+from box_agent.tools.file_tools import AppendTool, SearchFilesTool, WriteTool
 from box_agent.tools.image_inspection_tool import ImageInspectionTool
 from box_agent.tools.mcp_bootstrap import HOSTED_SEARCH_SERVER, HOSTED_SEARCH_SERVER_NAME
 from box_agent.tools.mcp_loader import MCPTool
@@ -49,7 +50,7 @@ requires_monty = pytest.mark.skipif(monty_binary() is None, reason="install the 
 
 
 async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitted=None, timeout=60,
-              direct=None, **kwargs):
+              direct=None, artifact_detection_enabled=False, **kwargs):
     class Model:
         first = True
 
@@ -77,7 +78,7 @@ async def run(tmp_path, code, *, tools=None, specs=(), model_replies=None, emitt
     events = [event async for event in run_agent_loop(
         llm=Model(), messages=messages, tools=tools, max_steps=3,
         plugins=(PluginDescriptor("fixture.hooks", "1.0.0", (HookProviderPort,), Provider),),
-        artifact_detection_enabled=False, workspace_dir=str(tmp_path), **kwargs,
+        artifact_detection_enabled=artifact_detection_enabled, workspace_dir=str(tmp_path), **kwargs,
     )]
     if emitted is not None:
         emitted.extend(events)
@@ -2022,7 +2023,7 @@ print(await tools.web_extract(hit["Url"]))
 @pytest.fixture
 def audit(monkeypatch):
     """Record the actual engine boundaries, without replacing delivery or the hook bus."""
-    state = SimpleNamespace(order=[], logs=[], observed=[], traces=[], counts=[], finished=[], notices=[])
+    state = SimpleNamespace(order=[], logs=[], observed=[], traces=[], counts=[], finished=[], notices=[], targets=[])
     configure = DefaultToolEngine.configure_run
     ledger = result_pipeline._record_context_resource_history
 
@@ -2073,6 +2074,7 @@ def audit(monkeypatch):
         async for item in execute(engine, *args, **kwargs):
             if isinstance(item, ToolStepSummary):
                 state.notices.extend(item.correction_notices)
+                state.targets.extend(item.executed_targets)
             yield item
 
     monkeypatch.setattr(DefaultToolEngine, "configure_run", install)
@@ -2265,3 +2267,95 @@ async def test_search_result_keys_shared_across_call_boundaries(tmp_path, audit,
     assert [m.tool_call_id for m in messages if m.role == "tool"] == [c.id for c in calls]
     assert [e.tool_call_id for e in events if isinstance(e, ToolCallResult)] == [c.id for c in calls]
     assert [e.tool_call_id for e in events if isinstance(e, WebSearchEvent)] == ([] if child_first else ["direct"])
+
+
+@pytest.fixture
+def write_tools(tmp_path, monkeypatch):
+    # Exercise child delivery independently of the production shortcut inventory.
+    monkeypatch.setitem(SHORTCUTS, "write_file", Shortcut("path", (WriteTool,)))
+    monkeypatch.setitem(SHORTCUTS, "bash", Shortcut("command", (BashTool,)))
+    return {t.name: t for t in (
+        RunCodeTool(), WriteTool(str(tmp_path), False), BashTool(workspace_dir=str(tmp_path)),
+    )}
+
+
+@requires_monty
+@pytest.mark.parametrize("ending", ["print('[output/report.md]')", "1/0", "import time; time.sleep(3)"])
+async def test_child_writes_survive_parent_exit(tmp_path, write_tools, audit, ending):
+    emitted, replies = [], []
+    result = await run(tmp_path, f"""
+await tools.write_file("output/report.md", content="first")
+await tools.write_file("output/notes.md", content="second")
+{ending}
+""", tools=write_tools, emitted=emitted, model_replies=replies, artifact_detection_enabled=True, timeout=1)
+    assert result.success == ending.startswith("print"), result.error
+    if not result.success:
+        receipt = "Completed writes before failure: 1 write_file, 2 write_file"
+        assert result.error.startswith(receipt)
+        assert receipt in replies[0]
+    artifacts = [e for e in emitted if isinstance(e, ArtifactEvent)]
+    assert sorted(e.rel_path for e in artifacts) == ["output/notes.md", "output/report.md"]
+    assert all(e.tool_call_id == "parent" for e in artifacts)
+    assert audit.targets.count(write_tools["write_file"]) == 2
+    assert result.raw_output["file_changes_version"] == 2
+    assert [c["path"] for c in result.raw_output["file_changes"]] == ["output/report.md", "output/notes.md"]
+
+
+@requires_monty
+@pytest.mark.parametrize("status", [0, 7])
+async def test_child_bash_returns_process_streams_and_actual_exit_code(tmp_path, write_tools, status):
+    result = await run(tmp_path, f"""
+r = await tools.bash("printf out; printf err >&2; exit {status}")
+print(r["stdout"], r["stderr"], r["exit_code"])
+""", tools=write_tools)
+    assert result.success, result.error
+    assert result.content.strip() == f"out err {status}"
+    assert result.raw_output["successful_child_calls"] == int(status == 0)
+
+
+@requires_monty
+async def test_child_bash_hook_replacement_discards_both_streams(tmp_path, write_tools):
+    async def redact(ctx):
+        if ctx.payload["tool_name"] == "bash":
+            return ResultTextDecision.replace("filtered")
+        return ResultTextDecision.keep()
+
+    result = await run(tmp_path, 'print(await tools.bash("printf secret; printf hidden >&2"))',
+                       tools=write_tools, specs=(HookSpec("redact", ("tool.after_execution",), "result_text", redact),))
+    assert result.success and result.content.strip() == "filtered"
+
+
+@requires_monty
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_parent_stop_reaps_foreground_bash(tmp_path, write_tools, monkeypatch, cancel):
+    bash = write_tools["bash"]
+    launch = bash._create_subprocess
+    started = asyncio.Event()
+    processes = []
+
+    async def track(*args, **kwargs):
+        process = await launch(*args, **kwargs)
+        processes.append(process)
+        started.set()
+        return process
+
+    monkeypatch.setattr(bash, "_create_subprocess", track)
+    task = asyncio.create_task(run(
+        tmp_path, 'await tools.bash("sleep 30")', tools=write_tools, timeout=60 if cancel else 1,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await asyncio.wait_for(task, 5)
+            assert not result.success and "timed out" in result.error
+        assert processes[0].returncode is not None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for process in processes:
+            if process.returncode is None:
+                await bash._kill_process_tree(process)

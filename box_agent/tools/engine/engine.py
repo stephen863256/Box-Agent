@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -38,6 +38,7 @@ from ...session_trace import emit_session_trace
 from ..background_delegation import batch_checks_enabled, current_jobs, wait_instruction
 from ..base import Tool, ToolResult, ToolInvocationContext, bind_tool_cancellation
 from ..execution_result_tool import ReportExecutionResultTool
+from ..local_tool_exposure import WORKSPACE_MUTATING_TOOLS
 from ..file_change_receipts import persist_file_change
 from ..delegated_budget import DelegatedBudget, bind_budgets, current_budgets
 from ..bash_tool import BashTool
@@ -482,7 +483,7 @@ class DefaultToolEngine:
                     call.call_id, prepared, partial(self._invoke_child_tool, control, search, summary),
                     asyncio.Semaphore(max(1, self._options.max_parallel_tools)),
                     asyncio.Semaphore(self._options.web_search_concurrency),
-                    web_results=call.child_web_results,
+                    web_results=call.child_web_results, artifacts=call.child_artifacts,
                 ))
 
         def check_admission() -> str | None:
@@ -520,11 +521,17 @@ class DefaultToolEngine:
             return ToolResult(success=False, error="Child invocation cancelled")
         prepared = scope.prepared
         call = scope.prepare(name, arguments)
-        # Only corrections belong to the parent step. Visibility, progress and
-        # turn-ending decisions stay local to each child.
+        # Keep progress and turn-ending decisions local. A write can trigger
+        # the next step's completion gate even when the program later fails.
         summary = ToolStepSummary(correction_notices=parent_step.correction_notices)
+        mutating = call.name in WORKSPACE_MUTATING_TOOLS
+        if mutating:
+            summary.executed_targets = parent_step.executed_targets
         start = self._start_call(call, prepared, control, summary, search)
         async with scope.schedule(call, start):
+            if (mutating and call.allowed and self._options.artifact_detection_enabled
+                    and self._context.workspace_dir):
+                call.before_files = _snapshot_workspace_signatures(self._context.workspace_dir)
             result = ToolResult(success=False, error="Child invocation interrupted")
             request = self._request(call, prepared)
             with bind_budgets(self._child_budgets):
@@ -801,8 +808,19 @@ class DefaultToolEngine:
                 if not preserve_result_on_cancel or not context.is_cancelled():
                     raise
         if child_scope is None:
-            for event in self._public_events(call, result, content, outcome, emitted_paths):
+            artifacts = self._collect_artifacts(call, result, content, outcome, emitted_paths)
+            for event in outcome.events:
                 yield event
+            # Children have no public cards. Retain the latest version per path,
+            # including when the parent has no successful result of its own.
+            if call.child_artifacts:
+                call.child_artifacts.update((item.abs_path, item) for item in artifacts)
+                artifacts = list(call.child_artifacts.values())
+            for artifact in artifacts:
+                yield artifact
+        elif call.name in WORKSPACE_MUTATING_TOOLS and call.executed:
+            for artifact in self._collect_artifacts(call, result, content, outcome, emitted_paths):
+                child_scope.artifacts[artifact.abs_path] = replace(artifact, tool_call_id=child_scope.parent_id)
 
     async def _deliver_child(
         self, call: ToolCallRecord, scope: ChildToolScope, data: ToolResultPipelineInput, suppressed: bool,
@@ -822,6 +840,16 @@ class DefaultToolEngine:
             call.execution_result is not None and data.visible_content != call.execution_result.content
         )
         arguments = {} if modified else call.arguments
+        if call.executed and reply.success and call.name in WORKSPACE_MUTATING_TOOLS:
+            raw = data.result.raw_output or {}
+            # Accepting a draft chunk, cancelling it or matching an unchanged
+            # edit does not commit a file. Keep the native receipt order.
+            reply.write_completed = (
+                raw.get("type") in {"artifact", "intermediate_asset"}
+                or (call.name == "apply_patch" and bool(raw.get("files_changed")))
+            )
+            if not modified and raw.get("file_changes_version") == 2:
+                scope.file_changes.extend(raw["file_changes"])
         if (call.name in {"web_search", "web_extract"} and call.executed
                 and reply.success and reply.content and not suppressed):
             source = {"tool": call.name, "child_call_id": call.call_id}
@@ -851,10 +879,10 @@ class DefaultToolEngine:
         async with scope.audit:
             return await run_session_io(finalize)
 
-    def _public_events(
+    def _collect_artifacts(
         self, call: ToolCallRecord, result: ToolResult, content: str,
         outcome: ToolResultPipelineOutcome, emitted_paths: set,
-    ) -> Iterator[AgentEvent]:
+    ) -> list[ArtifactEvent]:
         context = self._context
         artifacts = []
         after = None
@@ -912,10 +940,7 @@ class DefaultToolEngine:
                 call, result, {Path(artifact.abs_path) for artifact in artifacts},
                 call.before_files, after,
             )
-        for event in outcome.events:
-            yield event
-        for artifact in artifacts:
-            yield artifact
+        return artifacts
 
     async def execute_calls(self, prepared: PreparedTools, calls: list[ToolCall],
                             control: ToolStepControl) -> AsyncIterator[AgentEvent | ToolStepSummary]:
